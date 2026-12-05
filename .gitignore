@@ -1,0 +1,18 @@
+# compiled output
+*.exe
+!gui7.exe
+
+# build artifacts / state
+*.log
+*.tmp
+bin/
+obj/
+
+# local config (keep out of repo)
+*.txt
+!README.md
+
+# OS junk
+.DS_Store
+Thumbs.db
+desktop.ini
