@@ -23,7 +23,8 @@ namespace DesktopOrbit
         private bool shown;
         private Bitmap[] scaledSprites = new Bitmap[0];
         private int spriteScale = 100;
-        private DesktopPoint[] lastBlitPositions;
+        private float[] lastBlitX;
+        private float[] lastBlitY;
         private bool needsFirstBlit = true;
 
         internal DesktopLayer(IntPtr parent, Rectangle area, Bitmap[] sprites, Action<int> open, Action<int> menu)
@@ -59,6 +60,11 @@ namespace DesktopOrbit
                 frame = new Bitmap(area.Width, area.Height, area.Width * 4, PixelFormat.Format32bppPArgb, pixels);
                 graphics = Graphics.FromImage(frame);
                 graphics.CompositingMode = CompositingMode.SourceOver;
+                // Sub-pixel rendering quality: smooth gliding + sharp sprite edges.
+                graphics.InterpolationMode = InterpolationMode.HighQualityBicubic;
+                graphics.CompositingQuality = CompositingQuality.HighQuality;
+                graphics.SmoothingMode = SmoothingMode.HighQuality;
+                graphics.PixelOffsetMode = PixelOffsetMode.Half;
             }
             catch
             {
@@ -107,12 +113,26 @@ namespace DesktopOrbit
                 if (image != null) image.Dispose();
         }
 
-        // True when every position moved <= 1px from the last blit (motion is negligible).
-        private static bool SameWithin1(DesktopPoint[] a, DesktopPoint[] b)
+        // Sub-pixel skip decision: true when every sprite's float render position has
+        // moved < 0.5 device-px from the last blit (the anti-aliased appearance is
+        // effectively unchanged), so we can skip the expensive UpdateLayeredWindow.
+        // The scaledOffX/spriteScale/offsetX/area mirror the per-sprite offset math in
+        // DrawFloat so the comparison is against the exact blit coordinates.
+        private static bool SameWithin(float[] lastX, float[] lastY, float[] newX, float[] newY,
+            int scaledCount, int spriteScale, int offsetX, int offsetY, Rectangle area)
         {
-            for (int i = 0; i < a.Length; i++)
-                if (Math.Abs(a[i].X - b[i].X) > 1 || Math.Abs(a[i].Y - b[i].Y) > 1)
+            for (int i = 0; i < newX.Length; i++)
+            {
+                int off = i < scaledCount ? offsetX * spriteScale / 100 : offsetX;
+                float nx = newX[i] + off - area.X;
+                float ny = newY[i] + offsetY - area.Y;
+                // lastX/lastY were stored as (newX+off, newY+offsetY) before the area
+                // offset, so subtract area to get the blit coordinate to compare.
+                float px = lastX[i] - area.X;
+                float py = lastY[i] - area.Y;
+                if (Math.Abs(nx - px) > 0.5f || Math.Abs(ny - py) > 0.5f)
                     return false;
+            }
             return true;
         }
 
@@ -121,25 +141,41 @@ namespace DesktopOrbit
             return index < scaledSprites.Length ? scaledSprites[index] : sprites[index];
         }
 
-        internal void Draw(DesktopPoint[] points, int offsetX, int offsetY)
+        // Sub-pixel render: blit each sprite at its exact float coordinate using GDI
+        // bilinear interpolation (DrawImage + PointF + HighQualityBicubic).  This is what
+        // makes slow orbits glide smoothly instead of stuttering on whole-pixel snaps.
+        // The integer 'positions' array is kept in sync (rounded) for click hit-testing.
+        internal void DrawFloat(float[] pointsX, float[] pointsY, int offsetX, int offsetY)
         {
             graphics.Clear(Color.Transparent);
             for (int i = 0; i < sprites.Length; i++)
             {
                 Bitmap image = SpriteAt(i);
-                int x = points[i].X + (i < scaledSprites.Length ? offsetX * spriteScale / 100 : offsetX) - area.X;
-                int y = points[i].Y + offsetY - area.Y;
-                positions[i] = new DesktopPoint(x, y);
-                graphics.DrawImageUnscaled(image, x, y);
+                int scaledOffX = i < scaledSprites.Length ? offsetX * spriteScale / 100 : offsetX;
+                float x = pointsX[i] + scaledOffX - area.X;
+                float y = pointsY[i] + offsetY - area.Y;
+                positions[i] = new DesktopPoint((int)Math.Round(x), (int)Math.Round(y));
+                // HighQualityBicubic + Half pixel offset keep edges sharp when the
+                // sprite is sub-pixel scaled; PArgb source format is already set.
+                graphics.DrawImage(image, new PointF(x, y));
             }
             // Skip the costly layered-window composite when nothing moved more than a
-            // pixel since the last blit. This is what makes dense presets stay smooth.
-            if (lastBlitPositions != null && !needsFirstBlit && SameWithin1(lastBlitPositions, positions))
+            // pixel (in float space) since the last blit.  Comparing the float render
+            // positions (not the rounded ints) keeps the sub-pixel anti-aliased glide
+            // alive; we only skip when the float delta is below the blit threshold.
+            if (lastBlitX != null && !needsFirstBlit && SameWithin(lastBlitX, lastBlitY, pointsX, pointsY, scaledSprites.Length, spriteScale, offsetX, offsetY, area))
                 return;
             needsFirstBlit = false;
-            if (lastBlitPositions == null)
-                lastBlitPositions = new DesktopPoint[positions.Length];
-            Array.Copy(positions, lastBlitPositions, positions.Length);
+            if (lastBlitX == null)
+            {
+                lastBlitX = new float[pointsX.Length];
+                lastBlitY = new float[pointsX.Length];
+            }
+            for (int i = 0; i < pointsX.Length; i++)
+            {
+                lastBlitX[i] = pointsX[i] + (i < scaledSprites.Length ? offsetX * spriteScale / 100 : offsetX);
+                lastBlitY[i] = pointsY[i] + offsetY;
+            }
 
             graphics.Flush(FlushIntention.Sync);
 

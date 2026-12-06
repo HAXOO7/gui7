@@ -19,6 +19,11 @@ namespace DesktopOrbit
         private DesktopItem[] icons;
         private DesktopPoint[] moving;
         private DesktopPoint[] positions;
+        // Sub-pixel render coordinates (float).  The int 'moving'/'positions' above are
+        // kept for hit-testing; the layer blits at these float positions so slow orbits
+        // glide smoothly instead of stuttering on whole-pixel quantization.
+        private float[] renderX;
+        private float[] renderY;
         private OrbitPath path;
         private Rectangle area;
         private int horizontalAnchor;
@@ -84,12 +89,19 @@ namespace DesktopOrbit
             icons = rotating.Concat(desktop.Items.Where(IsControl)).ToArray();
             moving = new DesktopPoint[rotating.Length];
             positions = new DesktopPoint[icons.Length];
+            renderX = new float[icons.Length];
+            renderY = new float[icons.Length];
             area = desktop.LayerWorkArea;
             Rectangle nativeArea = desktop.PrimaryWorkArea;
             for (int i = moving.Length; i < positions.Length; i++)
             {
                 DesktopPoint p = icons[i].Position.Point;
                 positions[i] = new DesktopPoint(p.X + area.X - nativeArea.X, p.Y + area.Y - nativeArea.Y);
+                // Mirror the fixed (non-orbiting) control-icon positions into the float
+                // render arrays so they blit at the same spot; FillFloat only writes the
+                // orbiting icons (0..moving.Length-1), leaving these untouched.
+                renderX[i] = (float)positions[i].X;
+                renderY[i] = (float)positions[i].Y;
             }
             int iconSize = desktop.IconSize;
             int spriteWidth = Math.Max(iconSize + 10, desktop.Spacing.X - 3);
@@ -105,6 +117,8 @@ namespace DesktopOrbit
                 extra = manualIcons.Count;
                 Array.Resize(ref moving, rotating.Length + extra);
                 Array.Resize(ref positions, icons.Length + extra);
+                Array.Resize(ref renderX, icons.Length + extra);
+                Array.Resize(ref renderY, icons.Length + extra);
                 foreach (var p in manualIcons)
                     sprites.Add(IsImageFile(p) ? OrbitIcon.CreateFromImage(p, spriteWidth, iconSize)
                                                 : OrbitIcon.CreateFromPath(p, spriteWidth, iconSize));
@@ -142,6 +156,8 @@ namespace DesktopOrbit
             horizontalAnchor = (spriteWidth - iconSize) / 2;
             moving = new DesktopPoint[manualIcons.Count];
             positions = new DesktopPoint[manualIcons.Count];
+            renderX = new float[manualIcons.Count];
+            renderY = new float[manualIcons.Count];
             foreach (var p in manualIcons)
                 sprites.Add(IsImageFile(p) ? OrbitIcon.CreateFromImage(p, spriteWidth, iconSize)
                                            : OrbitIcon.CreateFromPath(p, spriteWidth, iconSize));
@@ -187,9 +203,15 @@ namespace DesktopOrbit
 
         internal void Draw(double turns)
         {
-            path.Fill(moving, turns);
-            Array.Copy(moving, positions, moving.Length);
-            layer.Draw(positions, -horizontalAnchor, 0);
+            // Sub-pixel: compute float positions once, blit at those exact coords for
+            // smooth gliding, and mirror rounded ints into 'positions' for hit-testing.
+            path.FillFloat(renderX, renderY, turns);
+            for (int i = 0; i < moving.Length; i++)
+            {
+                moving[i] = new DesktopPoint((int)Math.Round(renderX[i]), (int)Math.Round(renderY[i]));
+                positions[i] = moving[i];
+            }
+            layer.DrawFloat(renderX, renderY, -horizontalAnchor, 0);
             if (manualMode)
                 return; // overlay only; keep the real desktop icons visible
             if (visibility == null)

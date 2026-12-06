@@ -378,6 +378,12 @@ namespace DesktopOrbit
         private bool windowAnimRunning;
         private Action windowAnimDone;
         private readonly Stopwatch windowAnimClock = new Stopwatch();
+        // Parallel opacity fade so the scale-up/down has no hard "vanish" edge
+        // (the minimize-residual the user saw).  baseOpacity is the user's 透明度
+        // setting; we drive Opacity = baseOpacity * fade during the animation and
+        // restore it when done (to baseOpacity on show, 0 is set right before Hide()).
+        private double windowAnimBaseOpacity;
+        private bool windowAnimFading;
         private double turns;
         private double lastFrame;
         private double lastCheck;
@@ -601,9 +607,14 @@ namespace DesktopOrbit
 
         internal void ShowControls()
         {
-            Opacity = 1;
+            // Only play the scale-up + fade-in when the window is currently hidden
+            // (came back from the tray).  For the normal "control already visible"
+            // cases, just make sure it's up front — no animation, no opacity clobber.
+            bool fromTray = !Visible;
             ShowInTaskbar = true;
             WindowState = FormWindowState.Normal;
+            if (fromTray)
+                Opacity = 0; // start invisible; the scale-up will fade it back in
             Show();
             // Force exact full size in case the DWM frame is stuck in a collapsed
             // geometry; only override when the client area is below the minimum.
@@ -613,8 +624,8 @@ namespace DesktopOrbit
             else
                 WindowOps.ShowToFront(Handle);
             Activate();
-            // 由小到大: animate from a small scale up to 1.0 around the window center.
-            StartWindowScaleAnimation(0.6, 1.0, null);
+            if (fromTray)
+                StartWindowScaleAnimation(0.6, 1.0, null); // 由小到大 + 淡入
         }
 
         private void HideToTray()
@@ -670,6 +681,9 @@ namespace DesktopOrbit
             windowScaleCenter = new Point(Left, Top);
             windowScaleFrom = new Size((int)(fw * from), (int)(fh * from));
             windowScaleTo = new Size((int)(fw * to), (int)(fh * to));
+            // Fade in parallel with the scale.  Shrink → fade out (to); grow → fade in.
+            windowAnimFading = to < from;
+            windowAnimBaseOpacity = Opacity;
             windowAnimClock.Restart();
             windowScaleDuration = 180;
             windowAnimDone = done;
@@ -691,10 +705,18 @@ namespace DesktopOrbit
             int cy = windowScaleCenter.Y + (windowScaleFrom.Height - h) / 2;
             try { WindowOps.ScaleWindow(Handle, cx, cy, w, h); }
             catch { }
+            // Parallel opacity fade: growing → 0..base, shrinking → base..0.
+            if (windowAnimFading)
+            {
+                double fade = windowAnimBaseOpacity * (1 - e);
+                Opacity = Math.Max(0.0, Math.Min(1.0, fade));
+            }
             if (t >= 1.0)
             {
                 windowAnimRunning = false;
                 uiAnimTimer.Stop();
+                if (!windowAnimFading)
+                    Opacity = windowAnimBaseOpacity; // show: restore the user's 透明度
                 if (windowAnimDone != null)
                 {
                     Action cb = windowAnimDone;
@@ -735,6 +757,12 @@ namespace DesktopOrbit
 
         internal void ExitProgram()
         {
+            // Instant, animation-free exit: fade the window out quickly so the desktop
+            // icon restore happens without the UI freezing on screen (the "close blank
+            // period" the user saw).  Stop any in-flight scale animation first.
+            windowAnimRunning = false;
+            uiAnimTimer.Stop();
+            Opacity = 0;
             exitRequested = true;
             Close();
             exitRequested = false;

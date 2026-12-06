@@ -452,6 +452,19 @@ namespace DesktopOrbit
 
         internal void Fill(DesktopPoint[] points, double turns)
         {
+            float[] fx = new float[points.Length];
+            float[] fy = new float[points.Length];
+            FillFloat(fx, fy, turns);
+            for (int i = 0; i < points.Length; i++)
+                points[i] = new DesktopPoint((int)Math.Round(fx[i]), (int)Math.Round(fy[i]));
+        }
+
+        // Sub-pixel (float) variant used for smooth rendering.  The int Fill() above
+        // quantizes to whole pixels, which makes slow orbits visibly stutter (icons
+        // hold still for a few frames, then jump 1px).  Renderers that can take a
+        // float coordinate use this to glide between pixels with anti-aliasing.
+        internal void FillFloat(float[] fx, float[] fy, double turns)
+        {
             // 中心直线: the whole row of icons translates left<->right (ping-pong) along
             // one straight line. Even spacing is guaranteed by construction (pitch), so
             // icons never pile up the way a folded closed loop would.
@@ -469,9 +482,9 @@ namespace DesktopOrbit
                     // even x-position for icon i, centered, shifted by the ping-pong
                     double baseFrac = total > 1 ? (2.0 * (i + 0.5) / total - 1) : 0; // -1..1
                     double x = lineHalfWidth * baseFrac + lineHalfWidth * tri * 0.35;
-                    points[n++] = new DesktopPoint(
-                        (int)Math.Round(centerX + x),
-                        (int)Math.Round(centerY));
+                    fx[n] = (float)(centerX + x);
+                    fy[n] = (float)centerY;
+                    n++;
                 }
                 return;
             }
@@ -486,9 +499,9 @@ namespace DesktopOrbit
                     double position = ringTurns + (icon + (layer % 2) * 0.5) / ring.Count;
                     double px, py;
                     ring.PointAt(position, out px, out py);
-                    points[index++] = new DesktopPoint(
-                        (int)Math.Round(centerX + px * cosine - py * sine),
-                        (int)Math.Round(centerY + px * sine + py * cosine));
+                    fx[index] = (float)(centerX + px * cosine - py * sine);
+                    fy[index] = (float)(centerY + px * sine + py * cosine);
+                    index++;
                 }
             }
         }
