@@ -378,12 +378,6 @@ namespace DesktopOrbit
         private bool windowAnimRunning;
         private Action windowAnimDone;
         private readonly Stopwatch windowAnimClock = new Stopwatch();
-        // Parallel opacity fade so the scale-up/down has no hard "vanish" edge
-        // (the minimize-residual the user saw).  baseOpacity is the user's 透明度
-        // setting; we drive Opacity = baseOpacity * fade during the animation and
-        // restore it when done (to baseOpacity on show, 0 is set right before Hide()).
-        private double windowAnimBaseOpacity;
-        private bool windowAnimFading;
         private double turns;
         private double lastFrame;
         private double lastCheck;
@@ -612,9 +606,11 @@ namespace DesktopOrbit
             // cases, just make sure it's up front — no animation, no opacity clobber.
             bool fromTray = !Visible;
             ShowInTaskbar = true;
-            WindowState = FormWindowState.Normal;
-            if (fromTray)
-                Opacity = 0; // start invisible; the scale-up will fade it back in
+            // Snap to Normal so the DWM frame is not in the tiny minimized geometry
+            // (which would make ScaleWindow capture a collapsed size and leave the
+            // window stuck small / the re-open "打不开").
+            if (WindowState == FormWindowState.Minimized)
+                WindowState = FormWindowState.Normal;
             Show();
             // Force exact full size in case the DWM frame is stuck in a collapsed
             // geometry; only override when the client area is below the minimum.
@@ -643,17 +639,18 @@ namespace DesktopOrbit
             if (hidingToTray)
                 return;
             hidingToTray = true;
-            // 由大到小: animate down to a small scale, then hide.  Hiding from a
-            // Normal state keeps the DWM frame layout intact so the next Show()
-            // restores the exact position.  The scale-down gives the smooth
-            // transition the user expects instead of an instant vanish.
+            // 由大到小: snap to Normal FIRST so the scale animation captures the FULL
+            // window size (not the tiny minimized DWM geometry), animate down to 0.6,
+            // then Hide.  Hiding from a Normal state keeps the layout intact so the
+            // next Show() restores the exact position.  The scale-down gives the
+            // smooth transition the user expects instead of an instant vanish.
+            if (WindowState == FormWindowState.Minimized)
+                WindowState = FormWindowState.Normal;
             StartWindowScaleAnimation(1.0, 0.6, () =>
             {
                 try
                 {
                     ShowInTaskbar = false;
-                    if (WindowState == FormWindowState.Minimized)
-                        WindowState = FormWindowState.Normal;
                     Hide();
                 }
                 finally
@@ -681,9 +678,6 @@ namespace DesktopOrbit
             windowScaleCenter = new Point(Left, Top);
             windowScaleFrom = new Size((int)(fw * from), (int)(fh * from));
             windowScaleTo = new Size((int)(fw * to), (int)(fh * to));
-            // Fade in parallel with the scale.  Shrink → fade out (to); grow → fade in.
-            windowAnimFading = to < from;
-            windowAnimBaseOpacity = Opacity;
             windowAnimClock.Restart();
             windowScaleDuration = 180;
             windowAnimDone = done;
@@ -705,18 +699,10 @@ namespace DesktopOrbit
             int cy = windowScaleCenter.Y + (windowScaleFrom.Height - h) / 2;
             try { WindowOps.ScaleWindow(Handle, cx, cy, w, h); }
             catch { }
-            // Parallel opacity fade: growing → 0..base, shrinking → base..0.
-            if (windowAnimFading)
-            {
-                double fade = windowAnimBaseOpacity * (1 - e);
-                Opacity = Math.Max(0.0, Math.Min(1.0, fade));
-            }
             if (t >= 1.0)
             {
                 windowAnimRunning = false;
                 uiAnimTimer.Stop();
-                if (!windowAnimFading)
-                    Opacity = windowAnimBaseOpacity; // show: restore the user's 透明度
                 if (windowAnimDone != null)
                 {
                     Action cb = windowAnimDone;
