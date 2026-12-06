@@ -60,11 +60,17 @@ namespace DesktopOrbit
                 frame = new Bitmap(area.Width, area.Height, area.Width * 4, PixelFormat.Format32bppPArgb, pixels);
                 graphics = Graphics.FromImage(frame);
                 graphics.CompositingMode = CompositingMode.SourceOver;
-                // Sub-pixel rendering quality: smooth gliding + sharp sprite edges.
-                graphics.InterpolationMode = InterpolationMode.HighQualityBicubic;
-                graphics.CompositingQuality = CompositingQuality.HighQuality;
-                graphics.SmoothingMode = SmoothingMode.HighQuality;
-                graphics.PixelOffsetMode = PixelOffsetMode.Half;
+                // Native-crisp blit: sprites are pre-rendered at their exact target
+                // pixel size (1:1 by default, or a pre-scaled size via SetSpriteScale),
+                // so blitting with NearestNeighbor keeps every icon edge as sharp as
+                // the real desktop.  A sub-pixel float coordinate just picks the
+                // nearest integer pixel (crisp) instead of re-sampling the whole sprite
+                // (which HighQualityBicubic did -> the "mushy" look the user saw).
+                // Smoothing stays off so we never soft-circle the icon glyphs.
+                graphics.InterpolationMode = InterpolationMode.NearestNeighbor;
+                graphics.PixelOffsetMode = PixelOffsetMode.None;
+                graphics.SmoothingMode = SmoothingMode.None;
+                graphics.CompositingQuality = CompositingQuality.Default;
             }
             catch
             {
@@ -142,8 +148,9 @@ namespace DesktopOrbit
         }
 
         // Sub-pixel render: blit each sprite at its exact float coordinate using GDI
-        // bilinear interpolation (DrawImage + PointF + HighQualityBicubic).  This is what
-        // makes slow orbits glide smoothly instead of stuttering on whole-pixel snaps.
+        // DrawImage + PointF.  With NearestNeighbor interpolation (set in the ctor) a
+        // sub-pixel coordinate picks the nearest integer pixel, keeping every icon as
+        // sharp as the native desktop instead of the mushy HighQualityBicubic resample.
         // The integer 'positions' array is kept in sync (rounded) for click hit-testing.
         internal void DrawFloat(float[] pointsX, float[] pointsY, int offsetX, int offsetY)
         {
@@ -155,8 +162,7 @@ namespace DesktopOrbit
                 float x = pointsX[i] + scaledOffX - area.X;
                 float y = pointsY[i] + offsetY - area.Y;
                 positions[i] = new DesktopPoint((int)Math.Round(x), (int)Math.Round(y));
-                // HighQualityBicubic + Half pixel offset keep edges sharp when the
-                // sprite is sub-pixel scaled; PArgb source format is already set.
+                // NearestNeighbor blit: native-crisp at 1:1, sub-pixel positioning.
                 graphics.DrawImage(image, new PointF(x, y));
             }
             // Skip the costly layered-window composite when nothing moved more than a

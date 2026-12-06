@@ -194,11 +194,13 @@ namespace DesktopOrbit
             // UI thread at a steady cadence; 30ms (≈33fps) is smooth for ≤8 icons,
             // scaling up to 110ms for very dense layouts.  Motion is delta-time
             // based, so a lower FPS never slows the orbit.
-            if (count <= 8) return 30;
-            if (count <= 14) return 40;
-            if (count <= 30) return 55;
-            if (count <= 60) return 80;
-            return 110;
+            // 16ms (=60fps) is the message-pump floor with timeBeginPeriod(1).  We
+            // hold a high frame rate up to 30 icons, then step down so dense layouts
+            // stay smooth without flooding the full-area UpdateLayeredWindow composite.
+            if (count <= 12) return 16;   // 60fps
+            if (count <= 30) return 24;   // ~40fps
+            if (count <= 60) return 33;   // ~30fps
+            return 48;                    // ~20fps for very dense
         }
 
         internal void Draw(double turns)
