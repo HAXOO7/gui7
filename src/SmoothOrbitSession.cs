@@ -173,10 +173,11 @@ namespace DesktopOrbit
         // Rotation speed is delta-time based, so lowering FPS never slows the orbit.
         private static int ChooseInterval(int count)
         {
-            // Lower bound raised to 30ms (≈33fps) instead of 15ms.  The WinForms
-            // message pump + BeginInvoke adds ~15-30ms of latency per tick, so a
-            // 15ms timer actually delivered unevenly (jitter).  30ms is smooth and
-            // matches the message-pump cadence.
+            // Adaptive frame interval: more icons → fewer full-screen blits so the
+            // desktop stays smooth.  The WinForms message-pump timer fires on the
+            // UI thread at a steady cadence; 30ms (≈33fps) is smooth for ≤8 icons,
+            // scaling up to 110ms for very dense layouts.  Motion is delta-time
+            // based, so a lower FPS never slows the orbit.
             if (count <= 8) return 30;
             if (count <= 14) return 40;
             if (count <= 30) return 55;

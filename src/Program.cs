@@ -82,6 +82,20 @@ namespace DesktopOrbit
             try { ShowWindow(hwnd, SW_SHOWNA); }
             catch { }
         }
+
+        // Smoothly move + resize the window to (cx,cy,w,h) in screen pixels.
+        // SWP_NOZORDER|SWP_NOACTIVATE|SWP_NOSENDCHANGING keep the Z-order and focus
+        // stable during the scale animation so it doesn't flicker or steal focus.
+        private const uint SWP_NOSENDCHANGING = 0x0800;
+        public static void ScaleWindow(IntPtr hwnd, int cx, int cy, int w, int h)
+        {
+            try
+            {
+                SetWindowPos(hwnd, IntPtr.Zero, cx, cy, w, h,
+                    SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOSENDCHANGING);
+            }
+            catch { }
+        }
     }
 
     static class DwmApi
@@ -150,6 +164,27 @@ namespace DesktopOrbit
         }
     }
 
+    // Bump the Windows timer resolution to 1ms so the WinForms message-pump timer
+    // can deliver ~16ms (60fps) ticks smoothly.  Default Windows resolution is ~15ms,
+    // which causes visible stutter in the orbit animation.
+    internal sealed class TimerResolution : IDisposable
+    {
+        [DllImport("winmm.dll")]
+        private static extern uint timeBeginPeriod(int period);
+        [DllImport("winmm.dll")]
+        private static extern uint timeEndPeriod(int period);
+
+        public TimerResolution()
+        {
+            try { timeBeginPeriod(1); } catch { }
+        }
+
+        public void Dispose()
+        {
+            try { timeEndPeriod(1); } catch { }
+        }
+    }
+
     internal static class Program
     {
         [STAThread]
@@ -192,6 +227,8 @@ namespace DesktopOrbit
                 {
                     if (stop)
                         return;
+                    using (new TimerResolution())
+                    {
                     using (var window = new OrbitWindow(apply, ellipse))
                     {
                         IntPtr handle = window.Handle;
@@ -217,6 +254,7 @@ namespace DesktopOrbit
                             applyWait.Unregister(null);
                             exitWait.Unregister(null);
                         }
+                    }
                     }
                 }
                 finally
@@ -290,7 +328,8 @@ namespace DesktopOrbit
         private static readonly string SettingsPath = Path.Combine(OrbitSession.StateDirectory, "Settings.txt");
         private static readonly string SourceSettingsPath = Path.Combine(OrbitSession.StateDirectory, "Source.txt");
         private SmoothOrbitSession session;
-        private readonly System.Threading.Timer timer;
+        private readonly System.Windows.Forms.Timer timer;
+        private readonly System.Windows.Forms.Timer uiAnimTimer;
         private readonly Stopwatch clock = new Stopwatch();
         private readonly ComboBox shape;
         private readonly ComboBox rotationMode;
@@ -332,7 +371,13 @@ namespace DesktopOrbit
         private bool exitRequested;
         private bool resourcesDisposed;
         private bool hidingToTray;
-        private int pendingFrame;
+        // Window scale-animation state (smooth show/hide, "由小到大 / 由大到小").
+        private Size windowScaleFrom, windowScaleTo;
+        private Point windowScaleCenter;
+        private int windowScaleDuration;
+        private bool windowAnimRunning;
+        private Action windowAnimDone;
+        private readonly Stopwatch windowAnimClock = new Stopwatch();
         private double turns;
         private double lastFrame;
         private double lastCheck;
@@ -342,7 +387,12 @@ namespace DesktopOrbit
         {
             this.autoApply = autoApply;
             session = new SmoothOrbitSession(ShowControls, () => RestoreOriginal(true));
-            timer = new System.Threading.Timer(QueueFrame, null, Timeout.Infinite, Timeout.Infinite);
+            timer = new System.Windows.Forms.Timer();
+            timer.Tick += (s, e) => Animate();
+            uiAnimTimer = new System.Windows.Forms.Timer();
+            uiAnimTimer.Interval = 16;
+            uiAnimTimer.Tick += (s, e) => OnUiAnimTick();
+            windowAnimDone = null;
             Text = AppName;
             appIcon = Icon.ExtractAssociatedIcon(Application.ExecutablePath) ?? SystemIcons.Application;
             Icon = appIcon;
@@ -552,21 +602,19 @@ namespace DesktopOrbit
         internal void ShowControls()
         {
             Opacity = 1;
-            // Tray restore: bring the taskbar button back, un-minimize, show and
-            // focus.  HideToTray hides the window from a Normal state (never leaves
-            // it Minimized), so the handle and layout stay intact; we just re-show.
             ShowInTaskbar = true;
             WindowState = FormWindowState.Normal;
             Show();
-            // If the DWM frame is still stuck in the minimized (tiny) geometry,
-            // force the exact size back with SetWindowPos.  We only do this when
-            // the client area is smaller than the minimum, so user resizing holds.
+            // Force exact full size in case the DWM frame is stuck in a collapsed
+            // geometry; only override when the client area is below the minimum.
             var min = MinimumSize;
             if (ClientSize.Width < min.Width || ClientSize.Height < min.Height)
                 WindowOps.RestoreSizeToFront(Handle, min.Width, min.Height);
             else
                 WindowOps.ShowToFront(Handle);
             Activate();
+            // 由小到大: animate from a small scale up to 1.0 around the window center.
+            StartWindowScaleAnimation(0.6, 1.0, null);
         }
 
         private void HideToTray()
@@ -577,17 +625,82 @@ namespace DesktopOrbit
             // a Normal state is safe: the DWM frame is not collapsed, so the next
             // Show() restores the exact layout.  We snap back to Normal first only
             // when currently minimized, to avoid the collapsed-frame path.
+            // Guard against re-entrancy: a scale animation or a previous Hide is
+            // already in flight.  The hidingToTray flag stays true for the whole
+            // async scale-down so OnResize (triggered by ScaleWindow) does not
+            // re-trigger HideToTray mid-animation.
+            if (hidingToTray)
+                return;
             hidingToTray = true;
-            try
+            // 由大到小: animate down to a small scale, then hide.  Hiding from a
+            // Normal state keeps the DWM frame layout intact so the next Show()
+            // restores the exact position.  The scale-down gives the smooth
+            // transition the user expects instead of an instant vanish.
+            StartWindowScaleAnimation(1.0, 0.6, () =>
             {
-                ShowInTaskbar = false;
-                if (WindowState == FormWindowState.Minimized)
-                    WindowState = FormWindowState.Normal;
-                Hide();
+                try
+                {
+                    ShowInTaskbar = false;
+                    if (WindowState == FormWindowState.Minimized)
+                        WindowState = FormWindowState.Normal;
+                    Hide();
+                }
+                finally
+                {
+                    hidingToTray = false;
+                }
+            });
+        }
+
+        // --- Smooth window scale animation ("由小到大 / 由大到小") ---------------------
+        // Top-tier WinForms pattern: animate the actual window bounds around the
+        // window center with an ease-out cubic curve, driven by a message-pump
+        // System.Windows.Forms.Timer (no cross-thread marshaling).  SetWindowPos with
+        // SWP_NOZORDER|SWP_NOACTIVATE|SWP_NOSENDCHANGING keeps Z-order and focus
+        // stable while the geometry changes.
+
+        private void StartWindowScaleAnimation(double from, double to, Action done)
+        {
+            if (!Visible || !IsHandleCreated)
+            {
+                if (done != null) done();
+                return;
             }
-            finally
+            int fw = Width, fh = Height;
+            windowScaleCenter = new Point(Left, Top);
+            windowScaleFrom = new Size((int)(fw * from), (int)(fh * from));
+            windowScaleTo = new Size((int)(fw * to), (int)(fh * to));
+            windowAnimClock.Restart();
+            windowScaleDuration = 180;
+            windowAnimDone = done;
+            windowAnimRunning = true;
+            uiAnimTimer.Interval = 16;
+            uiAnimTimer.Start();
+        }
+
+        private void OnUiAnimTick()
+        {
+            if (!windowAnimRunning) { uiAnimTimer.Stop(); return; }
+            double t = Math.Min(1.0, windowAnimClock.Elapsed.TotalMilliseconds / windowScaleDuration);
+            // Ease-out cubic: fast start, gentle settle.  Smooth, no overshoot.
+            double e = 1 - Math.Pow(1 - t, 3);
+            int w = (int)(windowScaleFrom.Width + (windowScaleTo.Width - windowScaleFrom.Width) * e);
+            int h = (int)(windowScaleFrom.Height + (windowScaleTo.Height - windowScaleFrom.Height) * e);
+            // Keep the same top-left anchor so the window scales from that corner.
+            int cx = windowScaleCenter.X + (windowScaleFrom.Width - w) / 2;
+            int cy = windowScaleCenter.Y + (windowScaleFrom.Height - h) / 2;
+            try { WindowOps.ScaleWindow(Handle, cx, cy, w, h); }
+            catch { }
+            if (t >= 1.0)
             {
-                hidingToTray = false;
+                windowAnimRunning = false;
+                uiAnimTimer.Stop();
+                if (windowAnimDone != null)
+                {
+                    Action cb = windowAnimDone;
+                    windowAnimDone = null;
+                    cb();
+                }
             }
         }
 
@@ -691,7 +804,8 @@ namespace DesktopOrbit
             if (running)
             {
                 running = false;
-                timer.Change(300, 300);
+                timer.Interval = 300;
+                timer.Enabled = true;
                 UpdateMotionStatus();
             }
             else
@@ -704,7 +818,8 @@ namespace DesktopOrbit
         {
             lastFrame = clock.Elapsed.TotalSeconds;
             running = true;
-            timer.Change(0, session.AdaptiveInterval);
+            timer.Interval = session.AdaptiveInterval;
+            timer.Enabled = true;
             UpdateMotionStatus();
         }
 
@@ -750,28 +865,12 @@ namespace DesktopOrbit
             }
         }
 
-        private void QueueFrame(object state)
-        {
-            if (Interlocked.Exchange(ref pendingFrame, 1) != 0)
-                return;
-            try
-            {
-                BeginInvoke((Action)(() =>
-                {
-                    try { if (active) Animate(); }
-                    finally { Interlocked.Exchange(ref pendingFrame, 0); }
-                }));
-            }
-            catch (InvalidOperationException)
-            {
-                Interlocked.Exchange(ref pendingFrame, 0);
-            }
-        }
-
         private void Animate()
         {
             try
             {
+                if (!active || !running)
+                    return;
                 double now = clock.Elapsed.TotalSeconds;
                 if (now - lastCheck >= 1.5)
                 {
@@ -783,14 +882,13 @@ namespace DesktopOrbit
                         return;
                     }
                 }
-                if (!running)
-                    return;
                 double signedSpeed = direction.SelectedIndex == 0 ? speed.Value : -speed.Value;
-                // Smooth motion: advance by the real elapsed time but clamp it to the
-                // timer interval.  When ticks are coalesced (pendingFrame drops a tick),
-                // 'now - lastFrame' can spike and make icons jump.  Clamping to the
-                // interval (100ms ceiling) keeps motion fluid even under load.
-                double dt = Math.Min(0.1, Math.Max(0.0, now - lastFrame));
+                // Smooth motion: advance by the real elapsed time.  The WinForms
+                // message-pump timer fires on the UI thread at a steady interval
+                // (16ms default), so dt is small and stable.  We still clamp to
+                // 100ms to guard against system hiccups (e.g. debugger, GC pause)
+                // without making icons jump.
+                double dt = Math.Min(0.1, Math.Max(0.001, now - lastFrame));
                 turns = (turns + dt * signedSpeed / 360) % 1;
                 lastFrame = now;
                 session.Draw(turns);
@@ -811,7 +909,7 @@ namespace DesktopOrbit
 
         private bool RestoreOriginal(bool showFailure)
         {
-            timer.Change(Timeout.Infinite, Timeout.Infinite);
+            timer.Enabled = false;
             clock.Stop();
             active = false;
             running = false;
@@ -939,6 +1037,7 @@ namespace DesktopOrbit
             {
                 resourcesDisposed = true;
                 timer.Dispose();
+                uiAnimTimer.Dispose();
                 session.Dispose();
                 if (tray != null)
                 {
