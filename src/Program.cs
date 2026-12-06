@@ -457,7 +457,7 @@ namespace DesktopOrbit
             opacityBar = AddSlider(options, 12, "透明度", 40, 100, 100, "%");
             opacityBar.ValueChanged += (sender, args) =>
             {
-                Opacity = opacityBar.Value / 100.0;
+                ApplyGlassTint(opacityBar.Value);
                 PersistUi("opacity", opacityBar.Value.ToString());
             };
 
@@ -535,9 +535,6 @@ namespace DesktopOrbit
             };
             tray.DoubleClick += (sender, args) => ShowControls();
             UpdateControls("待开始");
-            if (autoApply)
-                Opacity = 0;
-
             // Restore persisted theme + opacity, then apply them.
             int themeIdx;
             if (int.TryParse(Persisted("theme"), out themeIdx) && themeIdx >= 0 && themeIdx < Theme.Names.Length)
@@ -545,7 +542,13 @@ namespace DesktopOrbit
             int opIdx;
             if (int.TryParse(Persisted("opacity"), out opIdx) && opIdx >= 40 && opIdx <= 100)
                 opacityBar.Value = opIdx;
-            Opacity = opacityBar.Value / 100.0;
+            // NOTE: we no longer drive Form.Opacity.  A full-window alpha (<1)
+            // makes WinForms mis-render the client area (text lost / flicker / the
+            // "花屏" the user saw).  The window stays fully opaque; the "透明度"
+            // preference is kept for the glass-tint overlay instead (see
+            // opacityBar.ValueChanged).  Opacity is forced to 1 on startup.
+            Opacity = 1;
+            ApplyGlassTint(opacityBar.Value);
             Theme.Active = (Theme.Kind)themeChoice.SelectedIndex;
             ApplyTheme();
             ApplyWindowBackdrop();
@@ -885,6 +888,23 @@ namespace DesktopOrbit
                 case Theme.Kind.Dark:
                 case Theme.Kind.Light: DwmApi.ApplyMica(Handle); break;
             }
+        }
+        // "透明度" now drives the glass-tint overlay alpha, not Form.Opacity.
+        // 100% = full-theme solid look; lower = a lighter tint toward the surface.
+        // We tint the form BackColor (safe, re-paints cleanly) instead of using
+        // Form.Opacity < 1, which makes WinForms mis-render the client area
+        // (the "花屏" / lost text the user saw).  The window stays fully opaque.
+        private void ApplyGlassTint(int percent)
+        {
+            int p = Math.Max(0, Math.Min(100, percent));
+            var surface = Theme.Surface;
+            var card = Theme.Card;
+            int t = (100 - p) * 2;
+            int r = (surface.R * p + card.R * t) / 100;
+            int g = (surface.G * p + card.G * t) / 100;
+            int b = (surface.B * p + card.B * t) / 100;
+            this.BackColor = Color.FromArgb(r, g, b);
+            RecolorTree(this);
         }
         // Walk a control tree, recoloring containers as cards and inputs/text as theme-aware.
         private void RecolorTree(Control root)
