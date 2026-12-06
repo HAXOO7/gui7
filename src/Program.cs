@@ -83,19 +83,6 @@ namespace DesktopOrbit
             catch { }
         }
 
-        // Smoothly move + resize the window to (cx,cy,w,h) in screen pixels.
-        // SWP_NOZORDER|SWP_NOACTIVATE|SWP_NOSENDCHANGING keep the Z-order and focus
-        // stable during the scale animation so it doesn't flicker or steal focus.
-        private const uint SWP_NOSENDCHANGING = 0x0800;
-        public static void ScaleWindow(IntPtr hwnd, int cx, int cy, int w, int h)
-        {
-            try
-            {
-                SetWindowPos(hwnd, IntPtr.Zero, cx, cy, w, h,
-                    SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOSENDCHANGING);
-            }
-            catch { }
-        }
     }
 
     static class DwmApi
@@ -329,7 +316,6 @@ namespace DesktopOrbit
         private static readonly string SourceSettingsPath = Path.Combine(OrbitSession.StateDirectory, "Source.txt");
         private SmoothOrbitSession session;
         private readonly System.Windows.Forms.Timer timer;
-        private readonly System.Windows.Forms.Timer uiAnimTimer;
         private readonly Stopwatch clock = new Stopwatch();
         private readonly ComboBox shape;
         private readonly ComboBox rotationMode;
@@ -372,12 +358,6 @@ namespace DesktopOrbit
         private bool resourcesDisposed;
         private bool hidingToTray;
         // Window scale-animation state (smooth show/hide, "由小到大 / 由大到小").
-        private Size windowScaleFrom, windowScaleTo;
-        private Point windowScaleCenter;
-        private int windowScaleDuration;
-        private bool windowAnimRunning;
-        private Action windowAnimDone;
-        private readonly Stopwatch windowAnimClock = new Stopwatch();
         private double turns;
         private double lastFrame;
         private double lastCheck;
@@ -389,10 +369,6 @@ namespace DesktopOrbit
             session = new SmoothOrbitSession(ShowControls, () => RestoreOriginal(true));
             timer = new System.Windows.Forms.Timer();
             timer.Tick += (s, e) => Animate();
-            uiAnimTimer = new System.Windows.Forms.Timer();
-            uiAnimTimer.Interval = 16;
-            uiAnimTimer.Tick += (s, e) => OnUiAnimTick();
-            windowAnimDone = null;
             Text = AppName;
             appIcon = Icon.ExtractAssociatedIcon(Application.ExecutablePath) ?? SystemIcons.Application;
             Icon = appIcon;
@@ -601,14 +577,11 @@ namespace DesktopOrbit
 
         internal void ShowControls()
         {
-            // Only play the scale-up + fade-in when the window is currently hidden
-            // (came back from the tray).  For the normal "control already visible"
-            // cases, just make sure it's up front — no animation, no opacity clobber.
-            bool fromTray = !Visible;
+            // Re-show / bring the control window to the front.  Instant, no geometry
+            // animation (the rapid SetWindowPos scale used to leave a DWM ghost frame
+            // on the desktop).  Snap to Normal first so the DWM frame is not in the
+            // tiny minimized geometry, then force the exact size if it collapsed.
             ShowInTaskbar = true;
-            // Snap to Normal so the DWM frame is not in the tiny minimized geometry
-            // (which would make ScaleWindow capture a collapsed size and leave the
-            // window stuck small / the re-open "打不开").
             if (WindowState == FormWindowState.Minimized)
                 WindowState = FormWindowState.Normal;
             Show();
@@ -620,8 +593,6 @@ namespace DesktopOrbit
             else
                 WindowOps.ShowToFront(Handle);
             Activate();
-            if (fromTray)
-                StartWindowScaleAnimation(0.6, 1.0, null); // 由小到大 + 淡入
         }
 
         private void HideToTray()
@@ -632,84 +603,21 @@ namespace DesktopOrbit
             // a Normal state is safe: the DWM frame is not collapsed, so the next
             // Show() restores the exact layout.  We snap back to Normal first only
             // when currently minimized, to avoid the collapsed-frame path.
-            // Guard against re-entrancy: a scale animation or a previous Hide is
-            // already in flight.  The hidingToTray flag stays true for the whole
-            // async scale-down so OnResize (triggered by ScaleWindow) does not
-            // re-trigger HideToTray mid-animation.
+            // hidingToTray guards OnResize (which calls HideToTray when the window
+            // is minimized) from re-entering while we are mid-hide.
             if (hidingToTray)
                 return;
             hidingToTray = true;
-            // 由大到小: snap to Normal FIRST so the scale animation captures the FULL
-            // window size (not the tiny minimized DWM geometry), animate down to 0.6,
-            // then Hide.  Hiding from a Normal state keeps the layout intact so the
-            // next Show() restores the exact position.  The scale-down gives the
-            // smooth transition the user expects instead of an instant vanish.
+            // Instant hide (no scale animation): the rapid SetWindowPos geometry
+            // animation on a Sizable window makes DWM leave a ghost frame on the
+            // desktop ("重影").  Hiding from a Normal state is clean; the orbit layer
+            // on the desktop keeps running independently (it is a separate child
+            // window, not the control window).
             if (WindowState == FormWindowState.Minimized)
                 WindowState = FormWindowState.Normal;
-            StartWindowScaleAnimation(1.0, 0.6, () =>
-            {
-                try
-                {
-                    ShowInTaskbar = false;
-                    Hide();
-                }
-                finally
-                {
-                    hidingToTray = false;
-                }
-            });
-        }
-
-        // --- Smooth window scale animation ("由小到大 / 由大到小") ---------------------
-        // Top-tier WinForms pattern: animate the actual window bounds around the
-        // window center with an ease-out cubic curve, driven by a message-pump
-        // System.Windows.Forms.Timer (no cross-thread marshaling).  SetWindowPos with
-        // SWP_NOZORDER|SWP_NOACTIVATE|SWP_NOSENDCHANGING keeps Z-order and focus
-        // stable while the geometry changes.
-
-        private void StartWindowScaleAnimation(double from, double to, Action done)
-        {
-            if (!Visible || !IsHandleCreated)
-            {
-                if (done != null) done();
-                return;
-            }
-            int fw = Width, fh = Height;
-            windowScaleCenter = new Point(Left, Top);
-            windowScaleFrom = new Size((int)(fw * from), (int)(fh * from));
-            windowScaleTo = new Size((int)(fw * to), (int)(fh * to));
-            windowAnimClock.Restart();
-            windowScaleDuration = 180;
-            windowAnimDone = done;
-            windowAnimRunning = true;
-            uiAnimTimer.Interval = 16;
-            uiAnimTimer.Start();
-        }
-
-        private void OnUiAnimTick()
-        {
-            if (!windowAnimRunning) { uiAnimTimer.Stop(); return; }
-            double t = Math.Min(1.0, windowAnimClock.Elapsed.TotalMilliseconds / windowScaleDuration);
-            // Ease-out cubic: fast start, gentle settle.  Smooth, no overshoot.
-            double e = 1 - Math.Pow(1 - t, 3);
-            int w = (int)(windowScaleFrom.Width + (windowScaleTo.Width - windowScaleFrom.Width) * e);
-            int h = (int)(windowScaleFrom.Height + (windowScaleTo.Height - windowScaleFrom.Height) * e);
-            // Keep the same top-left anchor so the window scales from that corner.
-            int cx = windowScaleCenter.X + (windowScaleFrom.Width - w) / 2;
-            int cy = windowScaleCenter.Y + (windowScaleFrom.Height - h) / 2;
-            try { WindowOps.ScaleWindow(Handle, cx, cy, w, h); }
-            catch { }
-            if (t >= 1.0)
-            {
-                windowAnimRunning = false;
-                uiAnimTimer.Stop();
-                if (windowAnimDone != null)
-                {
-                    Action cb = windowAnimDone;
-                    windowAnimDone = null;
-                    cb();
-                }
-            }
+            ShowInTaskbar = false;
+            Hide();
+            hidingToTray = false;
         }
 
         private void ShowAnimation()
@@ -743,12 +651,11 @@ namespace DesktopOrbit
 
         internal void ExitProgram()
         {
-            // Instant, animation-free exit: fade the window out quickly so the desktop
-            // icon restore happens without the UI freezing on screen (the "close blank
-            // period" the user saw).  Stop any in-flight scale animation first.
-            windowAnimRunning = false;
-            uiAnimTimer.Stop();
+            // Instant, animation-free exit: fade the window out so the desktop-icon
+            // restore happens without the UI freezing on screen, and clear the orbit
+            // layer so no ghost icons linger.
             Opacity = 0;
+            session.ClearLayer();
             exitRequested = true;
             Close();
             exitRequested = false;
@@ -1051,7 +958,6 @@ namespace DesktopOrbit
             {
                 resourcesDisposed = true;
                 timer.Dispose();
-                uiAnimTimer.Dispose();
                 session.Dispose();
                 if (tray != null)
                 {

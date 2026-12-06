@@ -23,9 +23,6 @@ namespace DesktopOrbit
         private bool shown;
         private Bitmap[] scaledSprites = new Bitmap[0];
         private int spriteScale = 100;
-        private float[] lastBlitX;
-        private float[] lastBlitY;
-        private bool needsFirstBlit = true;
 
         internal DesktopLayer(IntPtr parent, Rectangle area, Bitmap[] sprites, Action<int> open, Action<int> menu)
         {
@@ -110,7 +107,6 @@ namespace DesktopOrbit
             DisposeSprites(scaledSprites);
             scaledSprites = next;
             spriteScale = percent;
-            needsFirstBlit = true; // sprites changed content; must re-blit once
         }
 
         private static void DisposeSprites(Bitmap[] images)
@@ -118,30 +114,6 @@ namespace DesktopOrbit
             foreach (Bitmap image in images)
                 if (image != null) image.Dispose();
         }
-
-        // Sub-pixel skip decision: true when every sprite's float render position has
-        // moved < 0.5 device-px from the last blit (the anti-aliased appearance is
-        // effectively unchanged), so we can skip the expensive UpdateLayeredWindow.
-        // The scaledOffX/spriteScale/offsetX/area mirror the per-sprite offset math in
-        // DrawFloat so the comparison is against the exact blit coordinates.
-        private static bool SameWithin(float[] lastX, float[] lastY, float[] newX, float[] newY,
-            int scaledCount, int spriteScale, int offsetX, int offsetY, Rectangle area)
-        {
-            for (int i = 0; i < newX.Length; i++)
-            {
-                int off = i < scaledCount ? offsetX * spriteScale / 100 : offsetX;
-                float nx = newX[i] + off - area.X;
-                float ny = newY[i] + offsetY - area.Y;
-                // lastX/lastY were stored as (newX+off, newY+offsetY) before the area
-                // offset, so subtract area to get the blit coordinate to compare.
-                float px = lastX[i] - area.X;
-                float py = lastY[i] - area.Y;
-                if (Math.Abs(nx - px) > 0.5f || Math.Abs(ny - py) > 0.5f)
-                    return false;
-            }
-            return true;
-        }
-
         private Bitmap SpriteAt(int index)
         {
             return index < scaledSprites.Length ? scaledSprites[index] : sprites[index];
@@ -165,23 +137,6 @@ namespace DesktopOrbit
                 // NearestNeighbor blit: native-crisp at 1:1, sub-pixel positioning.
                 graphics.DrawImage(image, new PointF(x, y));
             }
-            // Skip the costly layered-window composite when nothing moved more than a
-            // pixel (in float space) since the last blit.  Comparing the float render
-            // positions (not the rounded ints) keeps the sub-pixel anti-aliased glide
-            // alive; we only skip when the float delta is below the blit threshold.
-            if (lastBlitX != null && !needsFirstBlit && SameWithin(lastBlitX, lastBlitY, pointsX, pointsY, scaledSprites.Length, spriteScale, offsetX, offsetY, area))
-                return;
-            needsFirstBlit = false;
-            if (lastBlitX == null)
-            {
-                lastBlitX = new float[pointsX.Length];
-                lastBlitY = new float[pointsX.Length];
-            }
-            for (int i = 0; i < pointsX.Length; i++)
-            {
-                lastBlitX[i] = pointsX[i] + (i < scaledSprites.Length ? offsetX * spriteScale / 100 : offsetX);
-                lastBlitY[i] = pointsY[i] + offsetY;
-            }
 
             graphics.Flush(FlushIntention.Sync);
 
@@ -198,6 +153,25 @@ namespace DesktopOrbit
                     throw new Win32Exception();
                 shown = true;
             }
+        }
+
+        // Wipe the orbit layer: composite a fully transparent frame so no stale
+        // ghost icons linger when the control window hides or the program closes.
+        internal void ClearBlit()
+        {
+            if (Handle == IntPtr.Zero || dc == IntPtr.Zero)
+                return;
+            try
+            {
+                graphics.Clear(Color.Transparent);
+                graphics.Flush(FlushIntention.Sync);
+                var origin = new DesktopPoint();
+                var size = new DesktopPoint(area.Width, area.Height);
+                var blend = new BlendFunction { Alpha = 255, Format = 1 };
+                UpdateLayeredWindow(Handle, IntPtr.Zero, IntPtr.Zero, ref size, dc,
+                    ref origin, 0, ref blend, 2);
+            }
+            catch { }
         }
 
         protected override void WndProc(ref Message message)

@@ -225,6 +225,14 @@ namespace DesktopOrbit
             }
         }
 
+        // Wipe the orbit layer's composited surface so no ghost icons linger when the
+        // control window hides (minimize-to-tray) or the program closes.
+        internal void ClearLayer()
+        {
+            if (layer != null)
+                layer.ClearBlit();
+        }
+
         internal bool NeedsRestore()
         {
             if (manualMode)
