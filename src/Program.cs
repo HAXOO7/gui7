@@ -588,38 +588,21 @@ namespace DesktopOrbit
             if (WindowState == FormWindowState.Minimized)
                 WindowState = FormWindowState.Normal;
             Show();
-            // Force exact full size in case the DWM frame is stuck in a collapsed
-            // geometry; only override when the client area is below the minimum.
-            var min = MinimumSize;
-            if (ClientSize.Width < min.Width || ClientSize.Height < min.Height)
-                WindowOps.RestoreSizeToFront(Handle, min.Width, min.Height);
-            else
-                WindowOps.ShowToFront(Handle);
+            WindowOps.ShowToFront(Handle);
             Activate();
         }
 
         private void HideToTray()
         {
-            // Hide the window to the tray WITHOUT leaving it in the Minimized state.
-            // Minimizing (WindowState=Minimized) parks a visible window at the
-            // bottom-left of the screen, which the user does not want.  Hiding from
-            // a Normal state is safe: the DWM frame is not collapsed, so the next
-            // Show() restores the exact layout.  We snap back to Normal first only
-            // when currently minimized, to avoid the collapsed-frame path.
-            // hidingToTray guards OnResize (which calls HideToTray when the window
-            // is minimized) from re-entering while we are mid-hide.
+            // "Hide to tray" = minimize the window (DWM-native, synchronous, no
+            // async frame teardown -> no ghost / "重影").  With ShowInTaskbar=false
+            // it does not clutter the taskbar; the tray icon is the handle back.
+            // Minimize (not Hide()) is what the system does cleanly.
             if (hidingToTray)
                 return;
             hidingToTray = true;
-            // Instant hide (no scale animation): the rapid SetWindowPos geometry
-            // animation on a Sizable window makes DWM leave a ghost frame on the
-            // desktop ("重影").  Hiding from a Normal state is clean; the orbit layer
-            // on the desktop keeps running independently (it is a separate child
-            // window, not the control window).
-            if (WindowState == FormWindowState.Minimized)
-                WindowState = FormWindowState.Normal;
             ShowInTaskbar = false;
-            Hide();
+            WindowState = FormWindowState.Minimized;
             hidingToTray = false;
         }
 
