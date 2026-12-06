@@ -491,6 +491,15 @@ namespace DesktopOrbit
             WindowState = FormWindowState.Normal;
             Show();
             Activate();
+            // When the window was hidden from a minimized state (minimize-to-tray),
+            // Show() can restore the client area at a collapsed size and skip re-layout,
+            // leaving a tiny blank box with leftover controls.  If we detect that broken
+            // state (client area far smaller than the minimum), restore a sane size.
+            // We only do this when it's actually broken, so user resizing is preserved.
+            if (ClientSize.Width < 700 || ClientSize.Height < 700)
+                ClientSize = new Size(1018, 1040);
+            Invalidate(true);
+            UpdateStyles();
         }
 
         private void HideToTray()
@@ -693,7 +702,12 @@ namespace DesktopOrbit
                 if (!running)
                     return;
                 double signedSpeed = direction.SelectedIndex == 0 ? speed.Value : -speed.Value;
-                turns = (turns + Math.Min(0.25, now - lastFrame) * signedSpeed / 360) % 1;
+                // Smooth motion: advance by the real elapsed time but clamp it to the
+                // timer interval.  When ticks are coalesced (pendingFrame drops a tick),
+                // 'now - lastFrame' can spike and make icons jump.  Clamping to the
+                // interval (100ms ceiling) keeps motion fluid even under load.
+                double dt = Math.Min(0.1, Math.Max(0.0, now - lastFrame));
+                turns = (turns + dt * signedSpeed / 360) % 1;
                 lastFrame = now;
                 session.Draw(turns);
             }
