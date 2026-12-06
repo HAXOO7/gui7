@@ -21,6 +21,69 @@ namespace DesktopOrbit
     // Win11 Mica / Acrylic backdrop via dwmapi.dll.
     // Win11: full effect.  Win10: silently degrades to semi-transparent.  Win7: no-op.
     // Only changes our own window's rendering; no registry / wallpaper / system change.
+    // Window show/restore helpers for the tray.  Hiding a Sizable form that was
+    // minimized (Hide()) leaves its client area collapsed, so Show() comes back
+    // as a tiny gray box.  The robust pattern: keep the handle alive, and when
+    // showing, force it forward with SetWindowPos(HWND_TOPMOST) + SetForegroundWindow.
+    static class WindowOps
+    {
+        [DllImport("user32.dll")]
+        static extern bool SetWindowPos(IntPtr hWnd, IntPtr after, int x, int y, int cx, int cy, uint flags);
+
+        [DllImport("user32.dll")]
+        static extern bool SetForegroundWindow(IntPtr hWnd);
+
+        [DllImport("user32.dll")]
+        static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
+
+        [DllImport("user32.dll")]
+        static extern IntPtr GetForegroundWindow();
+
+        private static readonly IntPtr HWND_TOPMOST = new IntPtr(-1);
+        private static readonly IntPtr HWND_TOP = IntPtr.Zero;
+        // SWP flags: do not move, do not resize, do not change Z normally.
+        private const uint SWP_NOSIZE = 0x01, SWP_NOMOVE = 0x02, SWP_NOACTIVATE = 0x10, SWP_NOZORDER = 0x04;
+        private const int SW_SHOW = 5, SW_RESTORE = 9, SW_SHOWNA = 8;
+
+        public static void ShowToFront(IntPtr hwnd)
+        {
+            try
+            {
+                ShowWindow(hwnd, SW_RESTORE);
+                ShowWindow(hwnd, SW_SHOW);
+                // Pop to top-most briefly so it beats whatever currently has focus,
+                // then hand focus to us.  The brief topmost prevents the
+                // "restored behind other windows / off-screen" failure mode.
+                SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+                SetWindowPos(hwnd, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE);
+                SetForegroundWindow(hwnd);
+            }
+            catch { }
+        }
+
+        // Force-restore the window to an explicit size and bring it to the front.
+        // Used after minimize-to-tray when the DWM frame is stuck in the minimized
+        // (tiny) geometry and WinForms alone will not restore the client area.
+        public static void RestoreSizeToFront(IntPtr hwnd, int cx, int cy)
+        {
+            try
+            {
+                ShowWindow(hwnd, SW_RESTORE);
+                // SWP_NOZORDER=0x4 : keep Z-order from being forced behind.
+                SetWindowPos(hwnd, IntPtr.Zero, 0, 0, cx, cy, 0x4 | SWP_NOZORDER);
+                SetWindowPos(hwnd, HWND_TOP, 0, 0, cx, cy, SWP_NOZORDER);
+                SetForegroundWindow(hwnd);
+            }
+            catch { }
+        }
+
+        public static void MinimizeToTray(IntPtr hwnd)
+        {
+            try { ShowWindow(hwnd, SW_SHOWNA); }
+            catch { }
+        }
+    }
+
     static class DwmApi
     {
         [DllImport("dwmapi.dll")]
@@ -268,6 +331,7 @@ namespace DesktopOrbit
         private bool running;
         private bool exitRequested;
         private bool resourcesDisposed;
+        private bool hidingToTray;
         private int pendingFrame;
         private double turns;
         private double lastFrame;
@@ -481,30 +545,47 @@ namespace DesktopOrbit
         protected override void OnResize(EventArgs e)
         {
             base.OnResize(e);
-            if (WindowState == FormWindowState.Minimized && tray != null)
+            if (WindowState == FormWindowState.Minimized && tray != null && !hidingToTray)
                 HideToTray();
         }
 
         internal void ShowControls()
         {
             Opacity = 1;
+            // Top-tier tray restore.  Bring the taskbar button back, un-minimize,
+            // show and focus.  HideToTray never calls Hide(), so the handle and
+            // layout are intact and we restore the exact size the user last had.
+            ShowInTaskbar = true;
             WindowState = FormWindowState.Normal;
             Show();
+            // If the DWM frame is still stuck in the minimized (tiny) geometry,
+            // force the exact size back with SetWindowPos.  We only do this when
+            // the client area is smaller than the minimum, so user resizing holds.
+            var min = MinimumSize;
+            if (ClientSize.Width < min.Width || ClientSize.Height < min.Height)
+                WindowOps.RestoreSizeToFront(Handle, min.Width, min.Height);
+            else
+                WindowOps.ShowToFront(Handle);
             Activate();
-            // When the window was hidden from a minimized state (minimize-to-tray),
-            // Show() can restore the client area at a collapsed size and skip re-layout,
-            // leaving a tiny blank box with leftover controls.  If we detect that broken
-            // state (client area far smaller than the minimum), restore a sane size.
-            // We only do this when it's actually broken, so user resizing is preserved.
-            if (ClientSize.Width < 700 || ClientSize.Height < 700)
-                ClientSize = new Size(1018, 1040);
-            Invalidate(true);
-            UpdateStyles();
         }
 
         private void HideToTray()
         {
-            Hide();
+            // Top-tier WinForms tray pattern: NEVER call Hide() on the main form.
+            // Hide() on a Sizable form that is minimized collapses the DWM frame,
+            // so the next Show() restores a tiny gray box.  Instead we only toggle
+            // WindowState to Minimized and hide the taskbar button.  The window
+            // handle and its layout stay fully intact, so re-showing is clean.
+            hidingToTray = true;
+            try
+            {
+                ShowInTaskbar = false;
+                WindowState = FormWindowState.Minimized;
+            }
+            finally
+            {
+                hidingToTray = false;
+            }
         }
 
         private void ShowAnimation()
