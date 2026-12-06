@@ -552,9 +552,9 @@ namespace DesktopOrbit
         internal void ShowControls()
         {
             Opacity = 1;
-            // Top-tier tray restore.  Bring the taskbar button back, un-minimize,
-            // show and focus.  HideToTray never calls Hide(), so the handle and
-            // layout are intact and we restore the exact size the user last had.
+            // Tray restore: bring the taskbar button back, un-minimize, show and
+            // focus.  HideToTray hides the window from a Normal state (never leaves
+            // it Minimized), so the handle and layout stay intact; we just re-show.
             ShowInTaskbar = true;
             WindowState = FormWindowState.Normal;
             Show();
@@ -571,16 +571,19 @@ namespace DesktopOrbit
 
         private void HideToTray()
         {
-            // Top-tier WinForms tray pattern: NEVER call Hide() on the main form.
-            // Hide() on a Sizable form that is minimized collapses the DWM frame,
-            // so the next Show() restores a tiny gray box.  Instead we only toggle
-            // WindowState to Minimized and hide the taskbar button.  The window
-            // handle and its layout stay fully intact, so re-showing is clean.
+            // Hide the window to the tray WITHOUT leaving it in the Minimized state.
+            // Minimizing (WindowState=Minimized) parks a visible window at the
+            // bottom-left of the screen, which the user does not want.  Hiding from
+            // a Normal state is safe: the DWM frame is not collapsed, so the next
+            // Show() restores the exact layout.  We snap back to Normal first only
+            // when currently minimized, to avoid the collapsed-frame path.
             hidingToTray = true;
             try
             {
                 ShowInTaskbar = false;
-                WindowState = FormWindowState.Minimized;
+                if (WindowState == FormWindowState.Minimized)
+                    WindowState = FormWindowState.Normal;
+                Hide();
             }
             finally
             {
