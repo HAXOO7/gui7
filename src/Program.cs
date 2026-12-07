@@ -50,15 +50,20 @@ namespace DesktopOrbit
         private const uint SWP_NOSIZE = 0x01, SWP_NOMOVE = 0x02, SWP_NOACTIVATE = 0x10, SWP_NOZORDER = 0x04;
         private const int SW_SHOW = 5, SW_RESTORE = 9, SW_SHOWNA = 8, SW_HIDE = 0;
 
-        // Prepare the window for a clean hide (kills the running-X residual/ghost).
-        // The residual is DWM's hide transition compositing a half-erased client
-        // area of the Mica/Acrylic window.  Before WinForms Hide() we:
-        //   1. drop the glass backdrop (no glass layer to fade through),
-        //   2. RedrawWindow(RDO_ALL) to synchronously repaint+erase the whole
-        //      window (client + frame) so DWM's fade starts from a clean frame,
-        //   3. flush pending paint.
-        // We do NOT call ShowWindow(SW_HIDE): the main form is the
-        // Application.Run owner and a native hide would tear the loop down.
+        // Atomically hide the window the way the OS does it in one step, so DWM
+        // never composites a half-erased / glass-fade transition frame (the running-X
+        // residual/ghost).  Order:
+        //   1. drop the Mica/Acrylic backdrop -> no glass layer left to fade through
+        //   2. RedrawWindow(RDO_ALL) -> synchronously repaint+erase the whole window
+        //      (client + frame) so the backing is clean the instant it disappears
+        //   3. ShowWindow(SW_HIDE) -> single native hide, no two-phase WinForms repaint
+        // The caller still runs WinForms Hide() afterwards to keep Form.Visible in
+        // sync; SW_HIDE on the native handle does NOT end Application.Run.
+        // Wipe the window's backing synchronously right before it hides.  The
+        // running-X residual is a DWM transition frame that composites the
+        // (Mica/Acrylic) client area half-erased; repainting the whole window
+        // (client + frame) first gives the compositor a clean, fully-painted
+        // frame to start from, so the hide does not leave the "ghost".
         public static void PrepareHide(IntPtr hwnd)
         {
             try
@@ -170,6 +175,34 @@ namespace DesktopOrbit
             {
                 int type = 0;
                 DwmSetWindowAttribute(hwnd, 32, ref type, 4);
+            }
+            catch { }
+        }
+
+        // DWMWA_TRANSITIONS_FORCED_OFF = 23 (undocumented but used by many Win11
+        // shell tools): value 1 disables the DWM show/hide/resize *transition
+        // animation* for this window.  A running X-close hides a Mica/Acrylic
+        // window; DWM's hide-transition frame is exactly the "residual / ghost"
+        // (half-erased client area, lower windows show through).  Forcing
+        // transitions off makes the hide instantaneous -> no fade frame.
+        public static void ForceNoTransitions(IntPtr hwnd)
+        {
+            try
+            {
+                int on = 1;
+                DwmSetWindowAttribute(hwnd, 23, ref on, 4); // DWMWA_TRANSITIONS_FORCED_OFF
+            }
+            catch { }
+        }
+
+        // Re-enable DWM transitions (value 0 clears the forced-off flag) so the
+        // window animates normally when shown again.
+        public static void AllowTransitions(IntPtr hwnd)
+        {
+            try
+            {
+                int off = 0;
+                DwmSetWindowAttribute(hwnd, 23, ref off, 4);
             }
             catch { }
         }
@@ -921,21 +954,15 @@ namespace DesktopOrbit
         private void ApplyWindowBackdrop()
         {
             if (IsHandleCreated == false) return;
-            // Win11 Mica/Acrylic: DWM composites the glass backdrop BEHIND the window
-            // frame automatically.  We do NOT need to make the client area transparent
-            // (that's what Win11's DWM does for us).  We just tell DWM which backdrop
-            // type to use via DwmSetWindowAttribute.  The opaque BackColor we already
-            // set stays; it sits on top of the Mica/Acrylic layer.
-            //
-            // NOTE: Form.BackColor = Color.Transparent is NOT supported by WinForms
-            // (throws ArgumentException).  Only Control.BackColor can be Transparent.
-            // So we leave the form's BackColor alone and let DWM handle the rest.
-            switch (Theme.Active)
-            {
-                case Theme.Kind.Ios:  DwmApi.ApplyAcrylic(Handle); break;
-                case Theme.Kind.Dark:
-                case Theme.Kind.Light: DwmApi.ApplyMica(Handle); break;
-            }
+            // No DWM Mica/Acrylic backdrop.  The glass "look" is produced by the
+            // control layer (opaque themed BackColor + rounded cards + the glass
+            // tint in ApplyGlassTint), NOT by DWM's backdrop compositor.  Reason:
+            // a DWM Mica/Acrylic window that is Hidden (a running X-close) leaves a
+            // compositor fade frame -> the "residual / ghost" (half-erased client,
+            // lower windows show through).  Keeping the window a plain opaque
+            // window removes that fade source entirely, while the opaque themed
+            // back color + cards preserve the iOS-glass appearance.
+            DwmApi.ApplyNone(Handle);
         }
         // "透明度" now drives the glass-tint overlay alpha, not Form.Opacity.
         // 100% = full-theme solid look; lower = a lighter tint toward the surface.
