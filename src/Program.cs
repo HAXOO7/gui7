@@ -218,7 +218,13 @@ namespace DesktopOrbit
                     {
                     using (var window = new OrbitWindow(apply, ellipse))
                     {
-                        IntPtr handle = window.Handle;
+                        // Force the window handle to exist so the signal callbacks
+                        // can BeginInvoke onto it even when the form is hidden
+                        // (e.g. right after --apply hides it to the tray).  The
+                        // message loop below is a *plain* ApplicationContext, so the
+                        // form is NOT the main form: hiding or closing it never
+                        // ends the process -- only ExitProgram stops it.
+                        var _ = window.Handle;
                         var wait = ThreadPool.RegisterWaitForSingleObject(showSignal, (state, timedOut) =>
                         {
                             try { window.BeginInvoke((Action)window.ShowControls); }
@@ -234,7 +240,7 @@ namespace DesktopOrbit
                             try { window.BeginInvoke((Action)window.ExitProgram); }
                             catch (InvalidOperationException) { }
                         }, null, Timeout.Infinite, false);
-                        try { Application.Run(window); }
+                        try { Application.Run(); }
                         finally
                         {
                             wait.Unregister(null);
@@ -594,15 +600,17 @@ namespace DesktopOrbit
 
         private void HideToTray()
         {
-            // "Hide to tray" = minimize the window (DWM-native, synchronous, no
-            // async frame teardown -> no ghost / "重影").  With ShowInTaskbar=false
-            // it does not clutter the taskbar; the tray icon is the handle back.
-            // Minimize (not Hide()) is what the system does cleanly.
+            // "Hide to tray" = hide the form (not minimize/close).  Hide() does NOT
+            // tear down the main form, so Application.Run keeps the process alive
+            // (a running X-close stays parked, orbit keeps moving).  Opacity is now
+            // always 1 (no full-window alpha), so Hide() leaves no ghost frame.
+            // ShowInTaskbar=false keeps it off the taskbar; tray icon is the handle.
             if (hidingToTray)
                 return;
             hidingToTray = true;
             ShowInTaskbar = false;
-            WindowState = FormWindowState.Minimized;
+            if (Visible)
+                Hide();
             hidingToTray = false;
         }
 
@@ -637,14 +645,21 @@ namespace DesktopOrbit
 
         internal void ExitProgram()
         {
-            // Exit using the SAME system-minimize logic as "缩小" (no Opacity=0
-            // full-window alpha, no Hide() -> no ghost).  Minimize first (clean DWM
-            // frame teardown), clear the orbit layer, then close.
-            ShowInTaskbar = false;
-            WindowState = FormWindowState.Minimized;
-            session.ClearLayer();
+            // Exit: clean path (no Opacity=0 / no minimize residual).  Hide the form
+            // for a clean DWM teardown, clear the orbit layer, then stop the message
+            // loop explicitly.  Because Application.Run() is bound to a plain
+            // ApplicationContext (not this window), only Application.Exit() ends the
+            // process -- so a running X-close (Hide) can never kill the orbit.
+            if (exitRequested)
+                return;
+            OrbitSession.Log("ExitProgram invoked");
             exitRequested = true;
-            Close();
+            ShowInTaskbar = false;
+            if (Visible)
+                Hide();
+            try { session.ClearLayer(); } catch (Exception error) { OrbitSession.Log("Clear layer: " + error); }
+            Application.Exit();
+            OrbitSession.Log("ExitProgram issued Application.Exit");
             exitRequested = false;
         }
 
@@ -948,11 +963,16 @@ namespace DesktopOrbit
             {
                 e.Cancel = true;
                 HideToTray();
-                base.OnFormClosing(e);
                 return;
             }
-            if (!RestoreOriginal(e.CloseReason == CloseReason.UserClosing) && e.CloseReason == CloseReason.UserClosing)
+            // A real exit (ExitProgram -> Application.Exit) must never be cancelled:
+            // restore first, then let the form close so the message loop unwinds.
+            if (!exitRequested && e.CloseReason == CloseReason.UserClosing
+                && !RestoreOriginal(true))
+            {
                 e.Cancel = true;
+                return;
+            }
             base.OnFormClosing(e);
         }
 
