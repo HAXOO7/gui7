@@ -39,21 +39,33 @@ namespace DesktopOrbit
         [DllImport("user32.dll")]
         static extern IntPtr GetForegroundWindow();
 
+        [DllImport("user32.dll")]
+        static extern bool RedrawWindow(IntPtr hwnd, IntPtr lprcUpdate, IntPtr hRgnUpdate, uint uwFlags);
+        // RDO flags: invalidate whole window, force immediate redraw, include frame.
+        private const uint RDO_INVALID = 0x01, RDO_UPDATENOW = 0x100, RDO_FRAME = 0x400, RDO_ALL = 0x410;
+
         private static readonly IntPtr HWND_TOPMOST = new IntPtr(-1);
         private static readonly IntPtr HWND_TOP = IntPtr.Zero;
         // SWP flags: do not move, do not resize, do not change Z normally.
         private const uint SWP_NOSIZE = 0x01, SWP_NOMOVE = 0x02, SWP_NOACTIVATE = 0x10, SWP_NOZORDER = 0x04;
         private const int SW_SHOW = 5, SW_RESTORE = 9, SW_SHOWNA = 8, SW_HIDE = 0;
 
-        // Drop the DWM glass backdrop before the form hides.  A Mica/Acrylic
-        // backdrop composited into the desktop while the window disappears is what
-        // leaves the "residual / ghost frame" the user sees on a running X-close.
-        // Setting it to None first makes the hide repaint without the glass layer.
-        // (We deliberately do NOT call ShowWindow(SW_HIDE): the main form is the
-        // Application.Run owner and a native hide would tear the loop down.)
-        public static void DropBackdrop(IntPtr hwnd)
+        // Prepare the window for a clean hide (kills the running-X residual/ghost).
+        // The residual is DWM's hide transition compositing a half-erased client
+        // area of the Mica/Acrylic window.  Before WinForms Hide() we:
+        //   1. drop the glass backdrop (no glass layer to fade through),
+        //   2. RedrawWindow(RDO_ALL) to synchronously repaint+erase the whole
+        //      window (client + frame) so DWM's fade starts from a clean frame,
+        //   3. flush pending paint.
+        // We do NOT call ShowWindow(SW_HIDE): the main form is the
+        // Application.Run owner and a native hide would tear the loop down.
+        public static void PrepareHide(IntPtr hwnd)
         {
-            try { DwmApi.ApplyNone(hwnd); }
+            try
+            {
+                DwmApi.ApplyNone(hwnd);
+                RedrawWindow(hwnd, IntPtr.Zero, IntPtr.Zero, RDO_ALL);
+            }
             catch { }
         }
 
@@ -625,16 +637,24 @@ namespace DesktopOrbit
             // "Hide to tray" = hide the form (not minimize/close).  Hide() does NOT
             // tear down the main form, so Application.Run keeps the process alive
             // (a running X-close stays parked, orbit keeps moving).
-            // Hide atomically: drop the DWM Mica/Acrylic backdrop + SW_HIDE in one
-            // shot (no two-phase WinForms repaint -> no ghost frame), then sync the
-            // WinForms visible state.  ShowInTaskbar=false keeps it off the taskbar;
-            // the tray icon is the handle.
+            // Before the native hide, force a synchronous full repaint so the DWM
+            // compositor has a clean, fully-painted backing frame to fade from.
+            // Without this, Win11 DWM's hide transition composites a half-erased
+            // client area -> the "residual / ghost" (wallpaper + lower windows show
+            // through, text missing) the user saw on a running X-close.  Then drop
+            // the Mica/Acrylic backdrop so no glass layer lingers on the transition.
+            // ShowInTaskbar=false keeps it off the taskbar; the tray icon is the handle.
             if (hidingToTray)
                 return;
             hidingToTray = true;
             ShowInTaskbar = false;
-            if (IsHandleCreated)
-                WindowOps.DropBackdrop(Handle);
+            if (IsHandleCreated && Visible)
+            {
+                // Synchronous full repaint + drop the glass backdrop so DWM's
+                // hide-fade starts from a clean, fully-painted frame (no ghost).
+                try { Invalidate(true); Update(); } catch { }
+                WindowOps.PrepareHide(Handle);
+            }
             if (Visible)
                 Hide();
             hidingToTray = false;
@@ -680,8 +700,11 @@ namespace DesktopOrbit
                 return;
             exitRequested = true;
             ShowInTaskbar = false;
-            if (IsHandleCreated)
-                WindowOps.DropBackdrop(Handle);
+            if (IsHandleCreated && Visible)
+            {
+                try { Invalidate(true); Update(); } catch { }
+                WindowOps.PrepareHide(Handle);
+            }
             if (Visible)
                 Hide();
             try { session.ClearLayer(); } catch (Exception error) { OrbitSession.Log("Clear layer: " + error); }
