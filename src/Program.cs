@@ -44,6 +44,9 @@ namespace DesktopOrbit
         // RDO flags: invalidate whole window, force immediate redraw, include frame.
         private const uint RDO_INVALID = 0x01, RDO_UPDATENOW = 0x100, RDO_FRAME = 0x400, RDO_ALL = 0x410;
 
+        [DllImport("user32.dll")]
+        static extern bool UpdateWindow(IntPtr hwnd);
+
         private static readonly IntPtr HWND_TOPMOST = new IntPtr(-1);
         private static readonly IntPtr HWND_TOP = IntPtr.Zero;
         // SWP flags: do not move, do not resize, do not change Z normally.
@@ -70,6 +73,30 @@ namespace DesktopOrbit
             {
                 DwmApi.ApplyNone(hwnd);
                 RedrawWindow(hwnd, IntPtr.Zero, IntPtr.Zero, RDO_ALL);
+            }
+            catch { }
+        }
+
+        // Atomically hide with a single native ShowWindow(SW_HIDE): no two-phase
+        // WinForms Hide() repaint, so DWM composites no fade frame.  The caller syncs
+        // Form.Visible afterwards.  Call this AFTER FlushDwmFrame so the solid
+        // backing is committed to the DWM pipeline before the hide samples it.
+        public static void NativeHide(IntPtr hwnd)
+        {
+            try { ShowWindow(hwnd, SW_HIDE); }
+            catch { }
+        }
+
+        // Flush the DWM composition pipeline for this window: force a synchronous
+        // repaint (RDO_UPDATENOW) + UpdateWindow so the solid/no-backdrop backing is
+        // committed before a hide samples it.  Guards against the DWM backdrop state
+        // still being the old glass layer when the hide transition frame is captured.
+        public static void FlushDwmFrame(IntPtr hwnd)
+        {
+            try
+            {
+                RedrawWindow(hwnd, IntPtr.Zero, IntPtr.Zero, RDO_ALL);
+                UpdateWindow(hwnd);
             }
             catch { }
         }
@@ -683,13 +710,25 @@ namespace DesktopOrbit
             ShowInTaskbar = false;
             if (IsHandleCreated && Visible)
             {
-                // Synchronous full repaint + drop the glass backdrop so DWM's
-                // hide-fade starts from a clean, fully-painted frame (no ghost).
+                // Order matters (root-cause fix for the running-X residual):
+                //  1. ClearLayer: stop the orbit layer's last blit so the render
+                //     thread is not racing the hide (no stray frame into DWM).
+                //  2. PrepareHide: ApplyNone (solid, no Mica/Acrylic) + RedrawWindow
+                //     (synchronously paint+erase the whole backing) + SW_HIDE (one
+                //     atomic native hide, no two-phase WinForms fade frame).
+                //  3. One-frame flush so DWM's composition pipeline has committed
+                //     the solid/no-backdrop state before the hide samples it.
+                try { session.ClearLayer(); } catch { }
                 try { Invalidate(true); Update(); } catch { }
                 WindowOps.PrepareHide(Handle);
+                WindowOps.FlushDwmFrame(Handle);
+                WindowOps.NativeHide(Handle);
             }
+            // Sync WinForms state without a second WinForms Hide() call (which would
+            // trigger a second DWM fade frame).  NativeHide already did the atomic
+            // native SW_HIDE; just mark the form not visible.
             if (Visible)
-                Hide();
+                Visible = false;
             hidingToTray = false;
         }
 
