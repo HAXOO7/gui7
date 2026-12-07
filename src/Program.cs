@@ -43,7 +43,19 @@ namespace DesktopOrbit
         private static readonly IntPtr HWND_TOP = IntPtr.Zero;
         // SWP flags: do not move, do not resize, do not change Z normally.
         private const uint SWP_NOSIZE = 0x01, SWP_NOMOVE = 0x02, SWP_NOACTIVATE = 0x10, SWP_NOZORDER = 0x04;
-        private const int SW_SHOW = 5, SW_RESTORE = 9, SW_SHOWNA = 8;
+        private const int SW_SHOW = 5, SW_RESTORE = 9, SW_SHOWNA = 8, SW_HIDE = 0;
+
+        // Drop the DWM glass backdrop before the form hides.  A Mica/Acrylic
+        // backdrop composited into the desktop while the window disappears is what
+        // leaves the "residual / ghost frame" the user sees on a running X-close.
+        // Setting it to None first makes the hide repaint without the glass layer.
+        // (We deliberately do NOT call ShowWindow(SW_HIDE): the main form is the
+        // Application.Run owner and a native hide would tear the loop down.)
+        public static void DropBackdrop(IntPtr hwnd)
+        {
+            try { DwmApi.ApplyNone(hwnd); }
+            catch { }
+        }
 
         public static void ShowToFront(IntPtr hwnd)
         {
@@ -186,6 +198,14 @@ namespace DesktopOrbit
             Application.EnableVisualStyles();
             Application.SetCompatibleTextRenderingDefault(false);
 
+            // A WinForms app must install a ThreadException handler: without it any
+            // unhandled UI-thread exception terminates the whole process silently
+            // (the "exits immediately, ExitCode 0" failure).  Log and keep running.
+            AppDomain.CurrentDomain.UnhandledException += (s, a) =>
+                OrbitSession.Log("UnhandledException: " + a.ExceptionObject);
+            Application.ThreadException += (s, a) =>
+                OrbitSession.Log("ThreadException: " + a.Exception);
+
             string instanceName = @"Local\DesktopOrbit." + WindowsIdentity.GetCurrent().User.Value;
             using (var mutex = new Mutex(false, instanceName))
             using (var showSignal = new EventWaitHandle(false, EventResetMode.AutoReset, instanceName + ".Show"))
@@ -218,13 +238,11 @@ namespace DesktopOrbit
                     {
                     using (var window = new OrbitWindow(apply, ellipse))
                     {
-                        // Force the window handle to exist so the signal callbacks
-                        // can BeginInvoke onto it even when the form is hidden
-                        // (e.g. right after --apply hides it to the tray).  The
-                        // message loop below is a *plain* ApplicationContext, so the
-                        // form is NOT the main form: hiding or closing it never
-                        // ends the process -- only ExitProgram stops it.
-                        var _ = window.Handle;
+                        // The main form is the message-loop owner, so it auto-Shows
+                        // and OnShown runs.  Hiding it (HideToTray) does NOT end
+                        // Application.Run -- only Close/Dispose does.  So a running
+                        // X-close (cancelled in OnFormClosing + Hide) parks to the
+                        // tray and the orbit keeps moving; only ExitProgram stops it.
                         var wait = ThreadPool.RegisterWaitForSingleObject(showSignal, (state, timedOut) =>
                         {
                             try { window.BeginInvoke((Action)window.ShowControls); }
@@ -240,7 +258,7 @@ namespace DesktopOrbit
                             try { window.BeginInvoke((Action)window.ExitProgram); }
                             catch (InvalidOperationException) { }
                         }, null, Timeout.Infinite, false);
-                        try { Application.Run(); }
+                        try { Application.Run(window); }
                         finally
                         {
                             wait.Unregister(null);
@@ -596,19 +614,27 @@ namespace DesktopOrbit
             Show();
             WindowOps.ShowToFront(Handle);
             Activate();
+            // Re-apply the glass backdrop we dropped in HideAtomic (Mica/Acrylic),
+            // now that the frame is visible again -- a backdrop on a hidden frame
+            // is what produced the running-X ghost.
+            ApplyWindowBackdrop();
         }
 
         private void HideToTray()
         {
             // "Hide to tray" = hide the form (not minimize/close).  Hide() does NOT
             // tear down the main form, so Application.Run keeps the process alive
-            // (a running X-close stays parked, orbit keeps moving).  Opacity is now
-            // always 1 (no full-window alpha), so Hide() leaves no ghost frame.
-            // ShowInTaskbar=false keeps it off the taskbar; tray icon is the handle.
+            // (a running X-close stays parked, orbit keeps moving).
+            // Hide atomically: drop the DWM Mica/Acrylic backdrop + SW_HIDE in one
+            // shot (no two-phase WinForms repaint -> no ghost frame), then sync the
+            // WinForms visible state.  ShowInTaskbar=false keeps it off the taskbar;
+            // the tray icon is the handle.
             if (hidingToTray)
                 return;
             hidingToTray = true;
             ShowInTaskbar = false;
+            if (IsHandleCreated)
+                WindowOps.DropBackdrop(Handle);
             if (Visible)
                 Hide();
             hidingToTray = false;
@@ -652,14 +678,14 @@ namespace DesktopOrbit
             // process -- so a running X-close (Hide) can never kill the orbit.
             if (exitRequested)
                 return;
-            OrbitSession.Log("ExitProgram invoked");
             exitRequested = true;
             ShowInTaskbar = false;
+            if (IsHandleCreated)
+                WindowOps.DropBackdrop(Handle);
             if (Visible)
                 Hide();
             try { session.ClearLayer(); } catch (Exception error) { OrbitSession.Log("Clear layer: " + error); }
             Application.Exit();
-            OrbitSession.Log("ExitProgram issued Application.Exit");
             exitRequested = false;
         }
 
