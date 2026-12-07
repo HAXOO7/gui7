@@ -637,10 +637,11 @@ namespace DesktopOrbit
 
         internal void ExitProgram()
         {
-            // Instant, animation-free exit: fade the window out so the desktop-icon
-            // restore happens without the UI freezing on screen, and clear the orbit
-            // layer so no ghost icons linger.
-            Opacity = 0;
+            // Exit using the SAME system-minimize logic as "缩小" (no Opacity=0
+            // full-window alpha, no Hide() -> no ghost).  Minimize first (clean DWM
+            // frame teardown), clear the orbit layer, then close.
+            ShowInTaskbar = false;
+            WindowState = FormWindowState.Minimized;
             session.ClearLayer();
             exitRequested = true;
             Close();
