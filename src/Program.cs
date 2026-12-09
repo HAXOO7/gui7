@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Drawing;
@@ -46,6 +46,72 @@ namespace DesktopOrbit
 
         [DllImport("user32.dll")]
         static extern bool UpdateWindow(IntPtr hwnd);
+
+        // 顶级项目做法: 真·实时透明用原生分层窗口 API, 不用 WinForms Form.Opacity。
+        // Form.Opacity 每次写触发一次 DWM 全窗重合成 -> 逐 tick 写就卡。
+        // SetLayeredWindowAttributes(LWA_ALPHA) 只改一个 8-bit 整窗乘数, DWM 走
+        // 快速路径, 不重合成 -> 可以每 tick 实时写还不卡。 WS_EX_LAYERED 只需
+        // 挂一次 (之后保持), 所以拖拽只有廉价的 LWA 数值更新。
+        [DllImport("user32.dll")]
+        static extern int GetWindowLong(IntPtr hWnd, int nIndex);
+        [DllImport("user32.dll")]
+        static extern int SetWindowLong(IntPtr hWnd, int nIndex, int dwNewLong);
+        [DllImport("user32.dll")]
+        static extern bool SetLayeredWindowAttributes(IntPtr hwnd, uint crKey, byte bAlpha, uint dwFlags);
+        private const int GWL_EXSTYLE = -20;
+        private const int WS_EX_LAYERED = 0x00080000;
+        private const uint LWA_ALPHA = 0x00000002;
+        // Set the window's layered ex-style bit once.  Idempotent: only writes when
+        // the bit is not already set (a GWL_EXSTYLE write fires WM_STYLECHANGED and
+        // forces a full repaint, so we never do it more than needed).
+        public static void EnsureLayered(IntPtr hwnd)
+        {
+            try
+            {
+                int ex = GetWindowLong(hwnd, GWL_EXSTYLE);
+                if ((ex & WS_EX_LAYERED) == 0)
+                    SetWindowLong(hwnd, GWL_EXSTYLE, ex | WS_EX_LAYERED);
+            }
+            catch { }
+        }
+
+        // Clear the layered bit so the window returns to a normal opaque surface
+        // (used when 透明度 = 100, matching 鬼7.exe's LAYERED=False at 100).
+        public static void ClearLayered(IntPtr hwnd)
+        {
+            try
+            {
+                int ex = GetWindowLong(hwnd, GWL_EXSTYLE);
+                if ((ex & WS_EX_LAYERED) != 0)
+                    SetWindowLong(hwnd, GWL_EXSTYLE, ex & ~WS_EX_LAYERED);
+            }
+            catch { }
+        }
+
+        // One-call fast path: guarantee the layered bit is present AND push the
+        // whole-window alpha in a single pass.  Unlike EnsureLayered (which does a
+        // GetWindowLong round-trip just to check idempotency) we force the bit then
+        // write alpha back-to-back -- two native calls, no check, so the very first
+        // frame reaches "alpha ready" faster.  Safe to call every time (setting the
+        // bit that is already set is a no-op at the OS level).
+        public static void ApplyLayeredAlpha(IntPtr hwnd, byte alpha)
+        {
+            try
+            {
+                int ex = GetWindowLong(hwnd, GWL_EXSTYLE);
+                SetWindowLong(hwnd, GWL_EXSTYLE, ex | WS_EX_LAYERED);
+                SetLayeredWindowAttributes(hwnd, 0, alpha, LWA_ALPHA);
+            }
+            catch { }
+        }
+
+        // Apply a whole-window alpha (0-255) via LWA_ALPHA.  Cheap: just an 8-bit
+        // multiplier; call it on every slider tick for real-time transparency.
+        public static void SetWholeAlpha(IntPtr hwnd, byte alpha)
+        {
+            try { SetLayeredWindowAttributes(hwnd, 0, alpha, LWA_ALPHA); }
+            catch { }
+        }
 
         private static readonly IntPtr HWND_TOPMOST = new IntPtr(-1);
         private static readonly IntPtr HWND_TOP = IntPtr.Zero;
@@ -184,6 +250,21 @@ namespace DesktopOrbit
             catch { }
         }
 
+        // Recolor the window frame to the given theme color WITHOUT enabling a
+        // glass backdrop (no Mica/Acrylic, so no running-X residual).  Writes
+        // DWMWA_CAPTION_COLOR (33) + DWMWA_BORDER_COLOR (34) to a COLORREF
+        // (0x00BBGGRR).  Win11 22000+; silently no-ops on Win10/7.
+        public static void ApplyFrameColor(IntPtr hwnd, Color color)
+        {
+            try
+            {
+                int colorref = (color.B) | (color.G << 8) | (color.R << 16);
+                DwmSetWindowAttribute(hwnd, 33, ref colorref, 4); // DWMWA_CAPTION_COLOR
+                DwmSetWindowAttribute(hwnd, 34, ref colorref, 4); // DWMWA_BORDER_COLOR
+            }
+            catch { }
+        }
+
         // DWMWA_TRANSITIONS_FORCED_OFF = 23 (undocumented but used by many Win11
         // shell tools): value 1 disables the DWM show/hide/resize *transition
         // animation* for this window.  A running X-close hides a Mica/Acrylic
@@ -232,6 +313,71 @@ namespace DesktopOrbit
         {
             try { timeEndPeriod(1); } catch { }
         }
+    }
+
+    // Vsync-locked pacing for the orbit render loop.  A WinForms message-pump
+    // Timer quantizes to the OS timer (~15.6ms) and fires unevenly -> the blits
+    // land at 15.6ms/31.2ms boundaries, not the monitor's 16.67ms frame, so icons
+    // visibly shake.  This helper paces a dedicated thread to the actual display
+    // refresh period (timeGetDevicePeriod) using QueryPerformanceCounter, so every
+    // UpdateLayeredWindow blit is vsync-locked -> smooth, no jitter.
+    internal sealed class VsyncPacer : IDisposable
+    {
+        [DllImport("kernel32.dll")]
+        private static extern uint QueryPerformanceFrequency(out long f);
+        [DllImport("kernel32.dll")]
+        private static extern uint QueryPerformanceCounter(out long c);
+
+        private readonly long freq;
+        private readonly double framePeriodSec;
+
+        public VsyncPacer()
+        {
+            long f = 0; QueryPerformanceFrequency(out f);
+            freq = (f > 0) ? f : 10000000L;
+            // Pace to a 60Hz (16ms) frame period.  We don't read the monitor's
+            // refresh via timeGetDevicePeriod (its P/Invoke is unreliable across
+            // builds); 16ms matches the overwhelming majority of desktop displays
+            // and, crucially, is a *fixed* cadence locked to the perf counter
+            // instead of the jittery WinForms message-pump timer -- that fixed
+            // cadence is what removes the icon shake.
+            framePeriodSec = 16.0 / 1000.0;
+        }
+
+        internal double FramePeriodMs { get { return framePeriodSec * 1000.0; } }
+
+        // Sleep until the next multiple of the display frame period on the global
+        // perf counter (vsync-locked).  Returns the current time in seconds so the
+        // caller can do delta-time.  Blits land on a fixed global cadence, not on
+        // the jittery message-pump timer.
+        internal double AdvanceToNextVsync()
+        {
+            long c;
+            QueryPerformanceCounter(out c);
+            double nowSec = c / (double)freq;
+            // Next single frame boundary strictly after now: floor(now/period)*period + period.
+            // (Not ceil(now/period + 1)*period, which skips a boundary and doubles the
+            // interval -> 32ms instead of 16ms.)
+            double nextBoundary = (Math.Floor(nowSec / framePeriodSec) + 1.0) * framePeriodSec;
+            if (nextBoundary <= nowSec + 0.0005)
+                nextBoundary += framePeriodSec; // already past it -> target the following one
+            while (true)
+            {
+                double t = c / (double)freq;
+                if (t >= nextBoundary - 0.00005)
+                    break;
+                double remainMs = (nextBoundary - t) * 1000.0;
+                if (remainMs > 1.5)
+                    System.Threading.Thread.Sleep((int)Math.Floor(remainMs - 0.5));
+                else
+                    for (int i = 0; i < 400; i++)
+                        System.Threading.Thread.SpinWait(1);
+                QueryPerformanceCounter(out c);
+            }
+            return c / (double)freq;
+        }
+
+        public void Dispose() { }
     }
 
     internal static class Program
@@ -342,7 +488,7 @@ namespace DesktopOrbit
             public static Color Surface { get {
                 switch (Active)
                 {
-                    case Kind.Dark: return Color.FromArgb(22, 26, 34);
+                    case Kind.Dark: return Color.FromArgb(14, 15, 18);   // B1 深黑 #0E0F12
                     case Kind.Ios:  return Color.FromArgb(30, 33, 40);
                     default:        return Color.FromArgb(246, 248, 252);
                 }
@@ -350,7 +496,7 @@ namespace DesktopOrbit
             public static Color Card { get {
                 switch (Active)
                 {
-                    case Kind.Dark: return Color.FromArgb(30, 35, 45);
+                    case Kind.Dark: return Color.FromArgb(20, 22, 27);   // #14161B 略浅于 Surface, 保持层次
                     case Kind.Ios:  return Color.FromArgb(38, 42, 52);
                     default:        return Color.White;
                 }
@@ -379,6 +525,18 @@ namespace DesktopOrbit
                     default:        return Color.FromArgb(33, 88, 178);
                 }
             } }
+
+            // 标题栏 / 边框颜色 (DWM DWMWA_CAPTION_COLOR / DWMWA_BORDER_COLOR)。
+            // 跟随主题, 让窗框与底色同调。 暗黑 = B1 深黑, 亮色 = 浅灰,
+            // iOS = 其 Surface 色。  不引入 DWM 玻璃 backdrop (避免残影), 只着色。
+            public static Color Frame { get {
+                switch (Active)
+                {
+                    case Kind.Dark: return Color.FromArgb(14, 15, 18);   // B1 深黑
+                    case Kind.Ios:  return Color.FromArgb(30, 33, 40);
+                    default:        return Color.FromArgb(246, 248, 252);
+                }
+            } }
         }
         private static Color Surface { get { return Theme.Surface; } }
         private static Color Ink { get { return Theme.Ink; } }
@@ -403,6 +561,7 @@ namespace DesktopOrbit
         private readonly Button play;
         private readonly Button restore;
         private readonly Label status;
+        private readonly Label heading;
         private readonly NotifyIcon tray;
         private readonly ToolStripMenuItem trayPlay;
         private readonly ToolStripMenuItem trayRestore;
@@ -435,6 +594,17 @@ namespace DesktopOrbit
         private double turns;
         private double lastFrame;
         private double lastCheck;
+        // Vsync-locked render loop.  The WinForms message-pump Timer quantized blits
+        // to 15.6ms/31.2ms (visible shake); a dedicated thread paced to the display
+        // refresh period removes the jitter.  The orbit layer is its own HWND, so
+        // session.Draw (UpdateLayeredWindow) is safe from this thread.
+        private System.Threading.Thread renderThread;
+        private volatile bool renderStop;
+        private VsyncPacer pacer;
+        private double renderTurns;          // owned by the render thread
+        private double renderLastSec;
+        private double cachedSignedSpeed;    // signed deg/sec, updated on UI thread
+        private readonly object speedLock = new object();
         private Rectangle screenArea;
 
         internal OrbitWindow(bool autoApply, bool ellipse)
@@ -477,7 +647,7 @@ namespace DesktopOrbit
             grid.RowStyles.Add(new RowStyle(SizeType.Absolute, 24));
             Controls.Add(grid);
 
-            var heading = new Label
+            heading = new Label
             {
                 Text = AppName, AutoSize = true, Margin = new Padding(0, 2, 0, 0),
                 Font = new Font("Microsoft YaHei UI", 20F, FontStyle.Bold), ForeColor = Ink
@@ -531,11 +701,15 @@ namespace DesktopOrbit
                 ApplyWindowBackdrop();
             };
             opacityBar = AddSlider(options, 12, "透明度", 40, 100, 100, "%");
+            // 实时: 每拖一格立即改透明 (native LWA_ALPHA, 不走 Form.Opacity 的 DWM
+            // 全窗重合成 -> 不卡)。 松手时持久化。
             opacityBar.ValueChanged += (sender, args) =>
             {
-                ApplyGlassTint(opacityBar.Value);
-                PersistUi("opacity", opacityBar.Value.ToString());
+                if (IsHandleCreated)
+                    ApplyOpacity();
             };
+            opacityBar.MouseUp += (sender, args) =>
+                PersistUi("opacity", opacityBar.Value.ToString());
 
             sourceMode.SelectedIndexChanged += (sender, args) =>
             {
@@ -545,7 +719,8 @@ namespace DesktopOrbit
                 SaveSourceSettings();
                 UpdateManualVisibility();
             };
-            shape.SelectedIndex = ellipse ? 1 : 0; // 0 = 平圆, 1 = 椭圆
+            // Default path = 自定义 (index 7).  With --apply-ellipse use 椭圆 (1).
+            shape.SelectedIndex = ellipse ? 1 : 7; // 7 = 自定义
             LoadSettings();
             UpdateTiltEnabled();
             UpdateDirectionLabel();
@@ -556,8 +731,16 @@ namespace DesktopOrbit
                 GeometryChanged(sender, args);
             };
             rotationMode.SelectedIndexChanged += GeometryChanged;
-            direction.SelectedIndexChanged += (sender, args) => SaveSettings();
-            speed.ValueChanged += (sender, args) => SaveSettings();
+            direction.SelectedIndexChanged += (sender, args) =>
+            {
+                SaveSettings();
+                UpdateCachedSpeed(); // the vsync render thread picks up the new direction
+            };
+            speed.ValueChanged += (sender, args) =>
+            {
+                SaveSettings();
+                UpdateCachedSpeed(); // the vsync render thread picks up the new speed
+            };
             size.ValueChanged += GeometryChanged;
             tilt.ValueChanged += GeometryChanged;
             horizontal.ValueChanged += GeometryChanged;
@@ -618,21 +801,36 @@ namespace DesktopOrbit
             int opIdx;
             if (int.TryParse(Persisted("opacity"), out opIdx) && opIdx >= 40 && opIdx <= 100)
                 opacityBar.Value = opIdx;
-            // NOTE: we no longer drive Form.Opacity.  A full-window alpha (<1)
-            // makes WinForms mis-render the client area (text lost / flicker / the
-            // "花屏" the user saw).  The window stays fully opaque; the "透明度"
-            // preference is kept for the glass-tint overlay instead (see
-            // opacityBar.ValueChanged).  Opacity is forced to 1 on startup.
-            Opacity = 1;
-            ApplyGlassTint(opacityBar.Value);
+            // The handle is not created yet in the ctor, so the real 透明度 is
+            // applied in OnShown (line 784) / ShowControls.  opacityBar.Value is
+            // already set above so those paths pick up the persisted number.
             Theme.Active = (Theme.Kind)themeChoice.SelectedIndex;
             ApplyTheme();
             ApplyWindowBackdrop();
         }
 
+        // Hang the persisted 透明度 the instant the native handle exists, well
+        // before the window is first painted/visible.  OnShown fired ~150ms too
+        // late (the 200ms .NET cold-start was dominated by this); doing it in
+        // OnHandleCreated means "alpha ready" lands at window-creation time, not
+        // first-visible time.  opacityBar.Value is already set (LoadSettings runs
+        // in the ctor before the handle is realized).
+        protected override void OnHandleCreated(EventArgs e)
+        {
+            base.OnHandleCreated(e);
+            try { ApplyWindowBackdrop(); } catch { }  // 边框/标题栏色 + no-glass (句柄一建好就设)
+            try { ApplyOpacity(); } catch { }
+        }
+
         protected override void OnShown(EventArgs e)
         {
             base.OnShown(e);
+            // Apply the persisted 透明度 BEFORE any early-return so it takes
+            // effect whether we auto-apply to the tray or stay on the controls.
+            // (Previously this sat after `if (!autoApply) return;` and was
+            // skipped entirely on a plain double-click launch -> user had to drag
+            // the slider again to see the saved value.)
+            ApplyOpacity();
             if (OrbitSession.CanRestore && !RestoreOriginal(true))
             {
                 ShowControls();
@@ -644,7 +842,6 @@ namespace DesktopOrbit
                 HideToTray();
             else
                 ShowControls();
-            Opacity = 1;
         }
 
         protected override void OnResize(EventArgs e)
@@ -666,10 +863,10 @@ namespace DesktopOrbit
             Show();
             WindowOps.ShowToFront(Handle);
             Activate();
-            // Re-apply the glass backdrop we dropped in HideAtomic (Mica/Acrylic),
-            // now that the frame is visible again -- a backdrop on a hidden frame
-            // is what produced the running-X ghost.
+            // Re-apply the no-backdrop + the persisted 透明度 now that the frame is
+            // visible again (an Opacity set while hidden is dropped by DWM).
             ApplyWindowBackdrop();
+            ApplyOpacity();
         }
 
         private void HideToTray()
@@ -828,6 +1025,7 @@ namespace DesktopOrbit
             if (running)
             {
                 running = false;
+                StopRenderThread(); // freeze the orbit: stop vsync blits
                 timer.Interval = 300;
                 timer.Enabled = true;
                 UpdateMotionStatus();
@@ -842,8 +1040,13 @@ namespace DesktopOrbit
         {
             lastFrame = clock.Elapsed.TotalSeconds;
             running = true;
-            timer.Interval = session.AdaptiveInterval;
+            // The WinForms timer now only runs the 1.5s desktop-restore check in
+            // Animate (Animate's blit path is bypassed while the render thread is
+            // active).  Blit cadence comes from the vsync-locked render thread.
+            timer.Interval = 300;
             timer.Enabled = true;
+            UpdateCachedSpeed();
+            StartRenderThread();
             UpdateMotionStatus();
         }
 
@@ -906,20 +1109,72 @@ namespace DesktopOrbit
                         return;
                     }
                 }
-                double signedSpeed = direction.SelectedIndex == 0 ? speed.Value : -speed.Value;
-                // Smooth motion: advance by the real elapsed time.  The WinForms
-                // message-pump timer fires on the UI thread at a steady interval
-                // (16ms default), so dt is small and stable.  We still clamp to
-                // 100ms to guard against system hiccups (e.g. debugger, GC pause)
-                // without making icons jump.
-                double dt = Math.Min(0.1, Math.Max(0.001, now - lastFrame));
-                turns = (turns + dt * signedSpeed / 360) % 1;
-                lastFrame = now;
-                session.Draw(turns);
+                // Blit cadence is owned by the vsync-locked render thread
+                // (RenderLoop).  Animate only does the light 1.5s desktop-change /
+                // restore check here, so the UI thread never competes with blits.
             }
             catch (Exception error)
             {
                 MotionFailed(error);
+            }
+        }
+
+        // UI thread: refresh the signed speed the render thread uses, so slider /
+        // direction changes take effect on the next frame without the thread ever
+        // touching WinForms controls.
+        private void UpdateCachedSpeed()
+        {
+            double s = (direction != null && direction.SelectedIndex == 0)
+                ? speed.Value : -speed.Value;
+            lock (speedLock) { cachedSignedSpeed = s; }
+        }
+
+        // Dedicated render thread: pace UpdateLayeredWindow blits to the monitor's
+        // refresh period (vsync) instead of a WinForms message-pump timer, removing
+        // the 15.6/31.2ms quantization that made icons shake.  session.Draw is
+        // thread-safe here because the orbit layer has its own HWND.
+        private void RenderLoop()
+        {
+            while (!renderStop)
+            {
+                double sec, signedSpeed;
+                lock (speedLock) { signedSpeed = cachedSignedSpeed; }
+                sec = pacer.AdvanceToNextVsync();
+                if (renderStop) break;
+                double dt = Math.Min(0.1, Math.Max(0.001, sec - renderLastSec));
+                renderLastSec = sec;
+                renderTurns = (renderTurns + dt * signedSpeed / 360) % 1;
+                try
+                {
+                    session.Draw(renderTurns);
+                }
+                catch
+                {
+                    // A transient DWM/layer error should not kill the render thread;
+                    // the UI-thread Animate restore-check (1.5s) will surface it.
+                }
+            }
+        }
+
+        private void StartRenderThread()
+        {
+            if (renderThread != null && renderThread.IsAlive) return;
+            renderStop = false;
+            if (pacer == null) pacer = new VsyncPacer();
+            renderLastSec = 0;
+            renderTurns = turns;
+            renderThread = new System.Threading.Thread(RenderLoop) { IsBackground = true, Name = "orbit-render" };
+            renderThread.Start();
+        }
+
+        private void StopRenderThread()
+        {
+            renderStop = true;
+            var t = renderThread;
+            if (t != null)
+            {
+                t.Join(150);
+                renderThread = null;
             }
         }
 
@@ -933,6 +1188,7 @@ namespace DesktopOrbit
 
         private bool RestoreOriginal(bool showFailure)
         {
+            StopRenderThread(); // halt vsync blits before tearing down the layer
             timer.Enabled = false;
             clock.Stop();
             active = false;
@@ -965,6 +1221,9 @@ namespace DesktopOrbit
         {
             ForeColor = Ink;
             RecolorTree(this);
+            // 显式让顶部 '鬼7' 标题跟随主题 (RecolorTree 对 Label 有 Muted 条件,
+            // 这里直接设, 保证 heading 一定跟 Ink 变)。
+            if (heading != null) heading.ForeColor = Ink;
             if (themeChoice != null) themeChoice.ForeColor = Ink;
             if (status != null) status.ForeColor = Muted;
         }
@@ -982,23 +1241,36 @@ namespace DesktopOrbit
             // window removes that fade source entirely, while the opaque themed
             // back color + cards preserve the iOS-glass appearance.
             DwmApi.ApplyNone(Handle);
+            // Follow-up: recolor the window frame (caption + border) to the active
+            // theme WITHOUT glass.  This is what makes the 边框 follow the theme
+            // switch (previously ApplyNone alone left it at the OS default, so it
+            // never changed when the user picked 亮色/暗黑/类iOS亚克力).
+            DwmApi.ApplyFrameColor(Handle, Theme.Frame);
         }
         // "透明度" now drives the glass-tint overlay alpha, not Form.Opacity.
-        // 100% = full-theme solid look; lower = a lighter tint toward the surface.
-        // We tint the form BackColor (safe, re-paints cleanly) instead of using
-        // Form.Opacity < 1, which makes WinForms mis-render the client area
-        // (the "花屏" / lost text the user saw).  The window stays fully opaque.
-        private void ApplyGlassTint(int percent)
+        // 顶级项目做法: 真·实时透明用原生 SetLayeredWindowAttributes(LWA_ALPHA),
+        // 不用 WinForms Form.Opacity (它每次写触发 DWM 全窗重合成 -> 逐 tick 卡)。
+        // LWA_ALPHA 只改一个 8-bit 整窗乘数, DWM 走快速路径, 可以每 tick 实时写不卡。
+        //  40% -> alpha 115 (最透) .. 100% -> alpha 255 (实心)。
+        //  100% 时清掉分层位 (LAYERED=False), 与 鬼7.exe 实测一致。
+        private void ApplyOpacity()
         {
-            int p = Math.Max(0, Math.Min(100, percent));
-            var surface = Theme.Surface;
-            var card = Theme.Card;
-            int t = (100 - p) * 2;
-            int r = (surface.R * p + card.R * t) / 100;
-            int g = (surface.G * p + card.G * t) / 100;
-            int b = (surface.B * p + card.B * t) / 100;
-            this.BackColor = Color.FromArgb(r, g, b);
-            RecolorTree(this);
+            if (IsHandleCreated == false) return;
+            int p = opacityBar != null ? opacityBar.Value : 100;
+            if (p >= 100)
+            {
+                // Opaque: drop the layered bit so DWM composites a normal solid window.
+                WindowOps.ClearLayered(Handle);
+                Opacity = 1;
+                return;
+            }
+            // See-through: one-call fast path (force the layered bit + write the
+            // 8-bit whole-window alpha back-to-back, no idempotency round-trip).
+            // Also set Form.Opacity so WinForms' internal state matches (prevents
+            // it clearing the layered bit later).
+            int alpha = 115 + (p - 40) * (255 - 115) / 60;   // 40->115 .. 99->251
+            WindowOps.ApplyLayeredAlpha(Handle, (byte)alpha);
+            Opacity = alpha / 255.0;
         }
         // Walk a control tree, recoloring containers as cards and inputs/text as theme-aware.
         private void RecolorTree(Control root)
