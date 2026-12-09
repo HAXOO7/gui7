@@ -117,28 +117,6 @@ namespace DesktopOrbit
             catch { }
         }
 
-        // Force-restore the window to an explicit size and bring it to the front.
-        // Used after minimize-to-tray when the DWM frame is stuck in the minimized
-        // (tiny) geometry and WinForms alone will not restore the client area.
-        public static void RestoreSizeToFront(IntPtr hwnd, int cx, int cy)
-        {
-            try
-            {
-                ShowWindow(hwnd, SW_RESTORE);
-                // SWP_NOZORDER=0x4 : keep Z-order from being forced behind.
-                SetWindowPos(hwnd, IntPtr.Zero, 0, 0, cx, cy, 0x4 | SWP_NOZORDER);
-                SetWindowPos(hwnd, HWND_TOP, 0, 0, cx, cy, SWP_NOZORDER);
-                SetForegroundWindow(hwnd);
-            }
-            catch { }
-        }
-
-        public static void MinimizeToTray(IntPtr hwnd)
-        {
-            try { ShowWindow(hwnd, SW_SHOWNA); }
-            catch { }
-        }
-
     }
 
     static class DwmApi
@@ -536,6 +514,8 @@ namespace DesktopOrbit
             folderBox = AddFolderPicker(options, 8);
             sourceMode = AddChoice(options, 9, "来源模式", "自动识别全部", "手动指定", "自动+手动");
             autoStart = AddCheckbox(options, 10, "开机自启");
+            // Clean up legacy 鬼7 value from older builds before reading state.
+            try { AutoStart.CleanupLegacy(); } catch { }
             try { autoStart.Checked = AutoStart.IsEnabled(); }
             catch { autoStart.Checked = false; }
             autoStart.CheckedChanged += (sender, args) => ToggleAutoStart();

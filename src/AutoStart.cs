@@ -10,8 +10,9 @@ namespace DesktopOrbit
     internal static class AutoStart
     {
         private const string RunKey =
-            @"Currentuser\Software\Microsoft\Windows\CurrentVersion\Run";
-        private const string ValueName = "鬼7";
+            @"Software\Microsoft\Windows\CurrentVersion\Run";
+        // ASCII value name so the registry key is stable across locales.
+        private const string ValueName = "gui7_autostart";
 
         internal static bool IsEnabled()
         {
@@ -32,11 +33,25 @@ namespace DesktopOrbit
                     else if (key.GetValueNames().Any(v => String.Equals(v, ValueName)))
                         key.DeleteValue(ValueName, false);
                 }
+                // Read-back verify: never report success on a silent no-op.
+                if (IsEnabled() != enabled)
+                    throw new InvalidOperationException("开机自启设置未能写入注册表。");
             }
             catch (Exception error)
             {
                 OrbitSession.Log("Auto-start toggle: " + error.Message);
                 throw;
+            }
+        }
+
+        // Remove the old Chinese-named registry value left by pre-v0.07 builds.
+        internal static void CleanupLegacy()
+        {
+            const string legacy = "鬼7";
+            using (var key = Registry.CurrentUser.OpenSubKey(RunKey, true))
+            {
+                if (key != null && key.GetValueNames().Any(v => String.Equals(v, legacy)))
+                    key.DeleteValue(legacy, false);
             }
         }
     }
